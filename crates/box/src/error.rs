@@ -424,7 +424,7 @@ pub(crate) enum RelayError {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConfigError {
     #[error(
-        "experimental feature `{feature}` requires a supported macOS or Linux ARM64 build with `native-filesystem-policy`"
+        "experimental feature `{feature}` requires a supported macOS or Linux ARM64/x86-64 build with `native-filesystem-policy`"
     )]
     ExperimentalFeatureUnavailable { feature: &'static str },
 

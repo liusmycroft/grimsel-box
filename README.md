@@ -48,6 +48,9 @@ cargo fetch --locked
 # Build headless Box Core binaries into target/release
 cargo build --locked --release -p strands-box -p strands-box-containment
 
+# Optional: include experimental native filesystem policy (macOS, Linux ARM64, and Linux x86-64)
+cargo build --locked --release -p strands-box -p strands-box-containment --features native-filesystem-policy
+
 # Build Box CLI (`box`) and Box Core helpers into target/debug
 cargo build --locked -p strands-box-cli -p strands-box -p strands-box-containment \
   --bin box --bin strands-box --bin strands-box-sock-alias --bin strands-box-contain-trampoline

@@ -48,6 +48,9 @@ cargo fetch --locked
 # 编译无 TUI 的 Box Core 二进制到 target/release
 cargo build --locked --release -p strands-box -p strands-box-containment
 
+# 可选：启用实验性原生文件系统策略（支持 macOS、Linux ARM64 与 Linux x86-64）
+cargo build --locked --release -p strands-box -p strands-box-containment --features native-filesystem-policy
+
 # 编译 Box CLI（box）与 Box Core 辅助二进制到 target/debug
 cargo build --locked -p strands-box-cli -p strands-box -p strands-box-containment \
   --bin box --bin strands-box --bin strands-box-sock-alias --bin strands-box-contain-trampoline

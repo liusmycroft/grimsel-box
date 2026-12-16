@@ -2,15 +2,18 @@
 use std::io;
 
 struct Type {
-    name: String,
+    name_start: usize,
+    name_end: usize,
     kind: u32,
     size: u32,
     count: usize,
     flags: bool,
-    tail: Vec<u8>,
+    tail_start: usize,
+    tail_end: usize,
 }
 pub(super) struct Btf {
     strings: Vec<u8>,
+    data: Vec<u8>,
     types: Vec<Type>,
 }
 fn invalid() -> io::Error {
@@ -28,10 +31,12 @@ fn word(bytes: &[u8], at: usize) -> io::Result<u32> {
             .map_err(|_| invalid())?,
     ))
 }
-fn text(strings: &[u8], at: u32) -> io::Result<String> {
-    let value = strings.get(at as usize..).ok_or_else(invalid)?;
-    let end = value.iter().position(|b| *b == 0).ok_or_else(invalid)?;
-    String::from_utf8(value[..end].to_vec()).map_err(|_| invalid())
+fn text_range(strings: &[u8], at: u32) -> io::Result<(usize, usize)> {
+    let start = at as usize;
+    let value = strings.get(start..).ok_or_else(invalid)?;
+    let len = value.iter().position(|b| *b == 0).ok_or_else(invalid)?;
+    std::str::from_utf8(&value[..len]).map_err(|_| invalid())?;
+    Ok((start, start + len))
 }
 impl Btf {
     pub(super) fn read() -> io::Result<Self> {
@@ -58,12 +63,15 @@ impl Btf {
             .get(strings_start..strings_end)
             .ok_or_else(invalid)?
             .to_vec();
-        let data = blob.get(types_start..types_end).ok_or_else(invalid)?;
+        let data = blob
+            .get(types_start..types_end)
+            .ok_or_else(invalid)?
+            .to_vec();
         let mut types = Vec::new();
         let mut at = 0;
         while at < data.len() {
-            let name = text(&strings, word(data, at)?)?;
-            let info = word(data, at + 4)?;
+            let (name_start, name_end) = text_range(&strings, word(&data, at)?)?;
+            let info = word(&data, at + 4)?;
             let kind = (info >> 24) & 31;
             let count = (info & 0xffff) as usize;
             let length = match kind {
@@ -74,24 +82,35 @@ impl Btf {
                 6 | 13 => count * 8,
                 _ => return Err(invalid()),
             };
-            let end = at + 12 + length;
+            let tail_start = at + 12;
+            let tail_end = tail_start.checked_add(length).ok_or_else(invalid)?;
+            if tail_end > data.len() {
+                return Err(invalid());
+            }
             types.push(Type {
-                name,
+                name_start,
+                name_end,
                 kind,
-                size: word(data, at + 8)?,
+                size: word(&data, at + 8)?,
                 count,
                 flags: info >> 31 != 0,
-                tail: data.get(at + 12..end).ok_or_else(invalid)?.to_vec(),
+                tail_start,
+                tail_end,
             });
-            at = end;
+            at = tail_end;
         }
-        Ok(Self { strings, types })
+        Ok(Self {
+            strings,
+            data,
+            types,
+        })
     }
     fn find(&self, name: &str, kind: u32) -> io::Result<(usize, &Type)> {
+        let target = name.as_bytes();
         self.types
             .iter()
             .enumerate()
-            .find(|(_, t)| t.name == name && t.kind == kind)
+            .find(|(_, t)| t.kind == kind && &self.strings[t.name_start..t.name_end] == target)
             .ok_or_else(invalid)
     }
     pub(super) fn hook(&self, name: &str, arguments: usize) -> io::Result<u32> {
@@ -107,8 +126,13 @@ impl Btf {
     }
     pub(super) fn member(&self, name: &str, field: &str) -> io::Result<i32> {
         let (_, description) = self.find(name, 4)?;
-        for member in description.tail.as_chunks::<12>().0 {
-            if text(&self.strings, word(member, 0)?)? == field {
+        let target = field.as_bytes();
+        for member in self.data[description.tail_start..description.tail_end]
+            .as_chunks::<12>()
+            .0
+        {
+            let (start, end) = text_range(&self.strings, word(member, 0)?)?;
+            if &self.strings[start..end] == target {
                 let offset = word(member, 8)?;
                 if description.flags && offset >> 24 != 0 || offset % 8 != 0 {
                     return Err(invalid());

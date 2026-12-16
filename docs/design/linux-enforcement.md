@@ -53,6 +53,7 @@ The optional [native filesystem policy](../user/native-filesystem-policy.md) add
 It requires a feature-enabled build and a kernel with seccomp notification, descriptor transfer, and BPF security hooks.
 The trusted process loads its identity guard with `CAP_BPF` and `CAP_PERFMON`, then drops those capabilities.
 Selected workloads pass their notification listener and filesystem root through the trusted launcher.
+On x86-64, the notification filter intercepts both the `*at` system calls and the permitted legacy path system calls (`open`, `unlink`, `rmdir`, `rename`, `mkdir`, and `symlink`), and the worker verifies the native architecture before normalizing legacy calls onto their `*at` argument layouts.
 The broker resolves paths inside that root and checks the same policy engine used by mediated requests.
 It transfers approved open descriptors and applies delete or rename through kernel-checked file identities.
 It never resumes an unchecked pathname operation after an approval.

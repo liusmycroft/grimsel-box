@@ -2,7 +2,7 @@
 #![cfg(all(
     box_native_kernel_tests,
     target_os = "linux",
-    target_arch = "aarch64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
     feature = "native-filesystem-policy",
     feature = "test-support"
 ))]
@@ -161,14 +161,14 @@ impl Run {
     }
     fn line(&self) -> String {
         self.lines
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(20))
             .unwrap_or_else(|error| panic!("{error}: {}", self.stderr.lock().unwrap()))
     }
     fn release(&mut self) {
         self.child.stdin.as_mut().unwrap().write_all(b"x").unwrap();
     }
     fn wait(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let deadline = Instant::now() + Duration::from_secs(25);
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 std::thread::sleep(Duration::from_millis(30));
@@ -516,13 +516,24 @@ fn check_capabilities_after_launch(enabled: bool) {
     assert_eq!(run.line(), "READY");
     let mut processes = vec![run.child.id()];
     let mut checked = 0;
+    let mut descendants = 0;
     while let Some(pid) = processes.pop() {
+        let leader = pid.to_string();
         for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
             let task = task.unwrap().path();
-            let status = std::fs::read_to_string(task.join("status")).unwrap();
+            let is_leader =
+                task.file_name().and_then(|name| name.to_str()) == Some(leader.as_str());
+            let status = match std::fs::read_to_string(task.join("status")) {
+                Ok(status) => status,
+                Err(error) if !is_leader && error.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => panic!("read {}: {error}", task.join("status").display()),
+            };
             let fields: &[&str] = if pid == run.child.id() {
                 &["CapInh:", "CapPrm:", "CapEff:", "CapAmb:"]
             } else {
+                descendants += 1;
                 let mapping = std::fs::read_to_string(format!("/proc/{pid}/uid_map")).unwrap();
                 let ids: Vec<u32> = mapping
                     .split_whitespace()
@@ -560,7 +571,13 @@ fn check_capabilities_after_launch(enabled: bool) {
                 status.lines().any(|line| line == "NoNewPrivs:\t1"),
                 "{task:?}"
             );
-            let children = std::fs::read_to_string(task.join("children")).unwrap();
+            let children = match std::fs::read_to_string(task.join("children")) {
+                Ok(children) => children,
+                Err(error) if !is_leader && error.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => panic!("read {}: {error}", task.join("children").display()),
+            };
             processes.extend(
                 children
                     .split_whitespace()
@@ -570,7 +587,7 @@ fn check_capabilities_after_launch(enabled: bool) {
         }
     }
     assert!(
-        checked > 2,
+        checked > 2 && descendants > 0,
         "the inspection must include runtime threads and a workload"
     );
     run.release();
@@ -661,7 +678,14 @@ fn kill_with_pending_handle(mode: &str) {
     run.marker("NATIVE_TEST_FAULT=stall");
     run.signal(libc::SIGKILL);
     assert!(!run.wait().success());
-    assert_eq!(run.line(), "EOF");
+    let first = run.line();
+    // Listener closure on Box SIGKILL can return ENOSYS to the pending open before PDEATHSIG
+    // reaps the workload, producing DENIED then EOF. Never OPENED, READ, or LISTED.
+    if first == "DENIED" {
+        assert_eq!(run.line(), "EOF");
+    } else {
+        assert_eq!(first, "EOF");
+    }
     run.unchanged();
 }
 

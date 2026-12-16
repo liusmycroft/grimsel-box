@@ -163,9 +163,9 @@ fn linux_help_and_version_remain_available_without_opt_in() {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "native-filesystem-policy"))]
+#[cfg(not(feature = "native-filesystem-policy"))]
 #[test]
-fn x86_native_policy_is_refused_before_state_or_schema_creation() {
+fn linux_native_policy_without_feature_is_refused_before_state_or_schema_creation() {
     let directory = tempfile::tempdir().expect("create the native-selection fixture");
     let config = directory.path().join("box.toml");
     let state = directory.path().join("state");
@@ -176,7 +176,7 @@ fn x86_native_policy_is_refused_before_state_or_schema_creation() {
         std::fs::write(
             &config,
             format!(
-                "name = \"native-x86-refusal\"\nbox_dir = {state:?}\n\
+                "name = \"native-feature-refusal\"\nbox_dir = {state:?}\n\
                  [experimental-features]\nnative-filesystem-policy = true\n\
                  [agent]\ncommand = [\"/bin/true\"]\n{selection}"
             ),
@@ -197,7 +197,7 @@ fn x86_native_policy_is_refused_before_state_or_schema_creation() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
                 !output.status.success(),
-                "native x86 selection must be refused"
+                "native selection without the feature must be refused"
             );
             assert!(
                 stderr.contains("experimental feature `native-filesystem-policy` requires"),
@@ -210,7 +210,7 @@ fn x86_native_policy_is_refused_before_state_or_schema_creation() {
     std::fs::write(
         &config,
         format!(
-            "name = \"native-x86-refusal\"\nbox_dir = {state:?}\n\
+            "name = \"native-feature-refusal\"\nbox_dir = {state:?}\n\
              [experimental-features]\nnative-filesystem-policy = false\n"
         ),
     )
@@ -235,5 +235,60 @@ fn x86_native_policy_is_refused_before_state_or_schema_creation() {
     assert!(
         schema.exists(),
         "the disabled-feature control must generate a schema"
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "native-filesystem-policy"))]
+#[test]
+fn x86_native_policy_validates_configuration_and_requires_loader_capabilities() {
+    let directory = tempfile::tempdir().expect("create the native-selection fixture");
+    let config = directory.path().join("box.toml");
+    let state = directory.path().join("state");
+    let schema = directory.path().join("schema");
+    let config_text = config.to_str().expect("UTF-8 configuration path");
+    let schema_text = schema.to_str().expect("UTF-8 schema path");
+    std::fs::write(
+        &config,
+        format!(
+            "name = \"native-x86-selection\"\nbox_dir = {state:?}\n\
+             [experimental-features]\nnative-filesystem-policy = true\n\
+             [agent]\ncommand = [\"/bin/true\"]\n"
+        ),
+    )
+    .expect("write the enabled native policy configuration");
+    let run_output = command(None, None, &["run", "--config", config_text]);
+    let stderr = String::from_utf8_lossy(&run_output.stderr);
+    assert!(
+        !run_output.status.success(),
+        "unprivileged x86-64 run without CAP_BPF/CAP_PERFMON must refuse startup"
+    );
+    assert!(
+        stderr.contains("native filesystem interception requires CAP_BPF and CAP_PERFMON"),
+        "{stderr}"
+    );
+    assert!(
+        !state.join("private").exists(),
+        "capability refusal must precede private state creation"
+    );
+    let schema_output = command(
+        None,
+        None,
+        &[
+            "policy",
+            "generate-schema",
+            "--config",
+            config_text,
+            "--output-dir",
+            schema_text,
+        ],
+    );
+    assert!(
+        schema_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&schema_output.stderr)
+    );
+    assert!(
+        schema.exists(),
+        "enabled x86-64 native policy must validate and generate a schema"
     );
 }

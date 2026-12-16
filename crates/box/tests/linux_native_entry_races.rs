@@ -2,7 +2,7 @@
 #![cfg(all(
     box_native_kernel_tests,
     target_os = "linux",
-    target_arch = "aarch64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
     feature = "native-filesystem-policy",
     feature = "test-support",
     box_native_test_faults

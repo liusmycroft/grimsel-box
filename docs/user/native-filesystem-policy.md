@@ -1,6 +1,6 @@
 # Experimental native filesystem policy
 
-This experimental feature adds Dogwood checks to selected native file operations on macOS and Linux ARM64.
+This experimental feature adds Dogwood checks to selected native file operations on macOS, Linux ARM64, and Linux x86-64.
 
 ### macOS requirements
 
@@ -34,14 +34,17 @@ An absent table or `false` leaves native interception disabled, including in an 
 A selected but unavailable mechanism refuses startup. Box never silently disables the selected checks.
 Signed macOS release artifacts include the experiment's code; unsigned build artifacts do not establish its signing requirements.
 
-### Linux ARM64 requirements
+<a id="linux-arm64-requirements"></a>
 
-Linux x86-64 builds refuse this feature during configuration validation, before creating Box state or starting a workload.
+### Linux requirements
+
+Linux ARM64 and Linux x86-64 builds support this feature when compiled with `native-filesystem-policy`.
+Builds without that Cargo feature refuse the setting during configuration validation, before creating Box state or starting a workload.
 
 The host must support seccomp user notifications, descriptor injection, BPF Linux Security Module hooks, and BPF type information.
 BPF lets Box attach the checks that prevent delete and rename from affecting a replacement file.
 The checks use the kernel's file identity while the filesystem operation holds its locks.
-Testing used Amazon Linux 2023 on ARM64 with kernel `6.12.111-136.204.amzn2023.aarch64`.
+Testing used Amazon Linux 2023 on ARM64 with kernel `6.12.111-136.204.amzn2023.aarch64` and Ubuntu 24.04.5 LTS on x86-64 with kernel `7.0.0-1021-gcp`.
 Other kernels and distributions need qualification.
 
 Start the trusted Box process with `CAP_BPF` and `CAP_PERFMON` when any workload selects native checks.
@@ -150,12 +153,15 @@ those operations before Box stopped. Normal shutdown cleanup does not protect th
 The signed tests cover normal detached-child cleanup and durable history across mode changes.
 Standard-release support still requires the remaining failure review and tests.
 
-### Linux ARM64
+<a id="linux-arm64"></a>
+
+### Linux (ARM64 and x86-64)
 
 The adapter checks file opens, creation, unlink, rename, directory creation and removal, symbolic-link creation, and path-based truncation.
+On Linux x86-64, legacy path system calls (`open`, `unlink`, `rmdir`, `rename`, `mkdir`, and `symlink`) normalize onto the same checks as their `*at` counterparts, and only the native 64-bit x86-64 ABI is accepted.
 Tests cover allowed and denied operations through agents, declared tools, and local MCP servers.
 Mount restrictions still apply beneath Dogwood policy.
-The adapter uses durable Dogwood history; this feature does not enable history skipping or batching.
+The adapter uses Box's existing Dogwood history and adds no separate history skipping or batching beyond [history persistence](policy.md#history-persistence-and-process-crashes).
 
 For file opens, Box opens the approved file and transfers that descriptor into the workload.
 For delete and rename, kernel checks restrict the worker to the approved file identities.
@@ -361,7 +367,7 @@ Changing TOML alone does not rewrite the stored record.
 
 ## Validate the Linux build
 
-Run the kernel suite on a qualified ARM64 Linux host with passwordless `sudo`:
+Run the kernel suite on a qualified ARM64 or x86-64 Linux host with passwordless `sudo`:
 
 ```sh
 bash test-native-filesystem/run-linux.sh

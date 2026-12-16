@@ -1,8 +1,9 @@
-/* A static ARM64 workload. Each operation calls Linux directly, without Shell. */
+/* A static Linux workload. Each operation calls Linux directly, without Shell. */
 #include <asm/unistd.h>
 #include <errno.h>
 #include <fcntl.h>
 
+#if defined(__aarch64__)
 static long invoke(long n, long a, long b, long c, long d, long e) {
     register long x0 __asm__("x0") = a;
     register long x1 __asm__("x1") = b;
@@ -13,6 +14,22 @@ static long invoke(long n, long a, long b, long c, long d, long e) {
     __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "memory");
     return x0;
 }
+#elif defined(__x86_64__)
+static long invoke(long n, long a, long b, long c, long d, long e) {
+    long ret;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+#else
+#error "unsupported architecture"
+#endif
 
 static void message(const char *text, long length) {
     invoke(__NR_write, 1, (long)text, length, 0, 0);
@@ -237,4 +254,8 @@ void native_main(long *stack) {
     invoke(__NR_exit, 0, 0, 0, 0, 0);
     __builtin_unreachable();
 }
+#if defined(__aarch64__)
 __asm__(".global _start\n_start:\nmov x0, sp\nbl native_main\n");
+#elif defined(__x86_64__)
+__asm__(".global _start\n_start:\nmov %rsp, %rdi\nand $-16, %rsp\ncall native_main\n");
+#endif

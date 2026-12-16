@@ -18,11 +18,23 @@ fn checked(value: i32) -> io::Result<i32> {
 
 pub(super) const OPERATIONS: &[libc::c_long] = &[
     libc::SYS_openat,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_open,
     libc::SYS_unlinkat,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_unlink,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_rmdir,
     libc::SYS_renameat,
     libc::SYS_renameat2,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_rename,
     libc::SYS_mkdirat,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_mkdir,
     libc::SYS_symlinkat,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_symlink,
     libc::SYS_truncate,
 ];
 

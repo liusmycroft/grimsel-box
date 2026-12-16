@@ -241,6 +241,7 @@ impl Registration {
                             if state.stopped.load(Ordering::Acquire) {
                                 break;
                             }
+                            let request = notify::normalize(request);
                             let response = if (request.data.number == libc::SYS_openat as i32
                                 && (request.data.args[2] & libc::O_CREAT as u64 == 0
                                     || request.data.args[2] & libc::O_PATH as u64 != 0))

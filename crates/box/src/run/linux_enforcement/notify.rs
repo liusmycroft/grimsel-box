@@ -199,6 +199,95 @@ pub(super) fn validate_registration(
     Ok(())
 }
 
+#[cfg(target_arch = "aarch64")]
+const EXPECTED_AUDIT_ARCH: u32 = 0xc000_00b7;
+#[cfg(target_arch = "x86_64")]
+const EXPECTED_AUDIT_ARCH: u32 = 0xc000_003e;
+
+const SUPPORTED_OPERATIONS: &[libc::c_long] = &[
+    libc::SYS_openat,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_open,
+    libc::SYS_unlinkat,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_unlink,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_rmdir,
+    libc::SYS_renameat,
+    libc::SYS_renameat2,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_rename,
+    libc::SYS_mkdirat,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_mkdir,
+    libc::SYS_symlinkat,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_symlink,
+    libc::SYS_truncate,
+];
+
+fn valid_arch(arch: u32) -> bool {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        arch == EXPECTED_AUDIT_ARCH
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = arch;
+        false
+    }
+}
+
+/// Normalize legacy x86-64 path syscalls onto their canonical `*at` layouts.
+pub(super) fn normalize(mut request: Request) -> Request {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let args = request.data.args;
+        match request.data.number as libc::c_long {
+            libc::SYS_open => {
+                request.data.number = libc::SYS_openat as i32;
+                request.data.args = [libc::AT_FDCWD as u64, args[0], args[1], args[2], 0, 0];
+            }
+            libc::SYS_unlink => {
+                request.data.number = libc::SYS_unlinkat as i32;
+                request.data.args = [libc::AT_FDCWD as u64, args[0], 0, 0, 0, 0];
+            }
+            libc::SYS_rmdir => {
+                request.data.number = libc::SYS_unlinkat as i32;
+                request.data.args = [
+                    libc::AT_FDCWD as u64,
+                    args[0],
+                    libc::AT_REMOVEDIR as u64,
+                    0,
+                    0,
+                    0,
+                ];
+            }
+            libc::SYS_rename => {
+                request.data.number = libc::SYS_renameat as i32;
+                request.data.args = [
+                    libc::AT_FDCWD as u64,
+                    args[0],
+                    libc::AT_FDCWD as u64,
+                    args[1],
+                    0,
+                    0,
+                ];
+            }
+            libc::SYS_mkdir => {
+                request.data.number = libc::SYS_mkdirat as i32;
+                request.data.args = [libc::AT_FDCWD as u64, args[0], args[1], 0, 0, 0];
+            }
+            libc::SYS_symlink => {
+                request.data.number = libc::SYS_symlinkat as i32;
+                request.data.args = [args[0], libc::AT_FDCWD as u64, args[1], 0, 0, 0];
+            }
+            _ => {}
+        }
+    }
+    request
+}
+
 /// Read one version-two request forwarded by the sole kernel-notification receiver.
 pub(super) fn receive_forwarded(socket: &mut UnixStream) -> io::Result<Request> {
     let mut poll = libc::pollfd {
@@ -258,16 +347,8 @@ pub(super) fn receive_forwarded(socket: &mut UnixStream) -> io::Result<Request> 
     }
     if request.pid == 0
         || request.flags != 0
-        || ![
-            libc::SYS_openat,
-            libc::SYS_unlinkat,
-            libc::SYS_renameat,
-            libc::SYS_renameat2,
-            libc::SYS_mkdirat,
-            libc::SYS_symlinkat,
-            libc::SYS_truncate,
-        ]
-        .contains(&(request.data.number as libc::c_long))
+        || !valid_arch(request.data.arch)
+        || !SUPPORTED_OPERATIONS.contains(&(request.data.number as libc::c_long))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -628,6 +709,8 @@ mod tests {
         let mut frame = [0_u8; 80];
         frame[8..12].copy_from_slice(&42_u32.to_le_bytes());
         frame[16..20].copy_from_slice(&(libc::SYS_openat as i32).to_le_bytes());
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        frame[20..24].copy_from_slice(&EXPECTED_AUDIT_ARCH.to_le_bytes());
         for id in [7_u64, 8] {
             frame[..8].copy_from_slice(&id.to_le_bytes());
             frame[32..40].copy_from_slice(&123_u64.to_le_bytes());
@@ -665,15 +748,116 @@ mod tests {
         let mut frame = [0_u8; 80];
         frame[8..12].copy_from_slice(&42_u32.to_le_bytes());
         frame[16..20].copy_from_slice(&(libc::SYS_statfs as i32).to_le_bytes());
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        frame[20..24].copy_from_slice(&EXPECTED_AUDIT_ARCH.to_le_bytes());
         sender.write_all(&frame).unwrap();
         assert_eq!(
             receive_forwarded(&mut receiver).err().unwrap().kind(),
             io::ErrorKind::InvalidData
         );
+        // Reject a non-native ABI even when the syscall number matches.
+        frame[16..20].copy_from_slice(&(libc::SYS_openat as i32).to_le_bytes());
+        for bad_arch in [0_u32, 0x4000_0003_u32, 0xc000_00f3_u32] {
+            frame[20..24].copy_from_slice(&bad_arch.to_le_bytes());
+            sender.write_all(&frame).unwrap();
+            assert_eq!(
+                receive_forwarded(&mut receiver).err().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
         sender.write_all(&frame[..1]).unwrap();
         assert_eq!(
             receive_forwarded(&mut receiver).err().unwrap().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn legacy_x86_syscalls_normalize_to_canonical_at_layouts() {
+        let make = |number: libc::c_long, args: [u64; 6]| Request {
+            id: 99,
+            pid: 1234,
+            flags: 0,
+            data: Data {
+                number: number as i32,
+                arch: EXPECTED_AUDIT_ARCH,
+                instruction: 0xdeadbeef,
+                args,
+            },
+        };
+        let cwd = libc::AT_FDCWD as u64;
+        let cases: &[(libc::c_long, [u64; 6], libc::c_long, [u64; 6])] = &[
+            (
+                libc::SYS_open,
+                [
+                    0x1000,
+                    libc::O_WRONLY as u64 | libc::O_CREAT as u64,
+                    0o640,
+                    0,
+                    0,
+                    0,
+                ],
+                libc::SYS_openat,
+                [
+                    cwd,
+                    0x1000,
+                    libc::O_WRONLY as u64 | libc::O_CREAT as u64,
+                    0o640,
+                    0,
+                    0,
+                ],
+            ),
+            (
+                libc::SYS_unlink,
+                [0x2000, 0, 0, 0, 0, 0],
+                libc::SYS_unlinkat,
+                [cwd, 0x2000, 0, 0, 0, 0],
+            ),
+            (
+                libc::SYS_rmdir,
+                [0x3000, 0, 0, 0, 0, 0],
+                libc::SYS_unlinkat,
+                [cwd, 0x3000, libc::AT_REMOVEDIR as u64, 0, 0, 0],
+            ),
+            (
+                libc::SYS_rename,
+                [0x4000, 0x5000, 0, 0, 0, 0],
+                libc::SYS_renameat,
+                [cwd, 0x4000, cwd, 0x5000, 0, 0],
+            ),
+            (
+                libc::SYS_mkdir,
+                [0x6000, 0o755, 0, 0, 0, 0],
+                libc::SYS_mkdirat,
+                [cwd, 0x6000, 0o755, 0, 0, 0],
+            ),
+            (
+                libc::SYS_symlink,
+                [0x7000, 0x8000, 0, 0, 0, 0],
+                libc::SYS_symlinkat,
+                [0x7000, cwd, 0x8000, 0, 0, 0],
+            ),
+            (
+                libc::SYS_openat,
+                [7, 0x9000, libc::O_RDONLY as u64, 0, 0, 0],
+                libc::SYS_openat,
+                [7, 0x9000, libc::O_RDONLY as u64, 0, 0, 0],
+            ),
+            (
+                libc::SYS_truncate,
+                [0xa000, 12, 0, 0, 0, 0],
+                libc::SYS_truncate,
+                [0xa000, 12, 0, 0, 0, 0],
+            ),
+        ];
+        for (raw_nr, raw_args, expected_nr, expected_args) in cases {
+            let normalized = normalize(make(*raw_nr, *raw_args));
+            assert_eq!(normalized.id, 99);
+            assert_eq!(normalized.pid, 1234);
+            assert_eq!(normalized.data.arch, EXPECTED_AUDIT_ARCH);
+            assert_eq!(normalized.data.number, *expected_nr as i32);
+            assert_eq!(normalized.data.args, *expected_args);
+        }
     }
 }

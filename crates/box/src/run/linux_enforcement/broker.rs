@@ -21,7 +21,9 @@ const RESOLVE_NO_SYMLINKS: u64 = 4;
 const RESOLVE_IN_ROOT: u64 = 16;
 #[cfg(target_arch = "aarch64")]
 const KERNEL_LARGEFILE: i32 = 0o400000;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
+const KERNEL_LARGEFILE: i32 = 0o100000;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 const KERNEL_LARGEFILE: i32 = libc::O_LARGEFILE;
 const NO_LINKS: u64 = RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS;
 const IN_ROOT: u64 = RESOLVE_IN_ROOT;
@@ -1218,6 +1220,20 @@ mod path_tests {
             operations((libc::O_PATH | libc::O_TRUNC | libc::O_WRONLY) as u64),
             Some(vec![FsOperation::ReadMetadata])
         );
+        assert_eq!(
+            operations((libc::O_RDONLY | libc::O_CLOEXEC | KERNEL_LARGEFILE) as u64),
+            Some(vec![FsOperation::ReadContent])
+        );
+        assert_eq!(
+            operations((libc::O_WRONLY | libc::O_APPEND | libc::O_CLOEXEC) as u64),
+            Some(vec![FsOperation::WriteContent])
+        );
+        assert_eq!(
+            operations((libc::O_RDWR | libc::O_CLOEXEC) as u64),
+            Some(vec![FsOperation::ReadContent, FsOperation::WriteContent])
+        );
+        assert_eq!(operations((libc::O_RDONLY | libc::O_DIRECT) as u64), None);
+        assert_eq!(operations((libc::O_RDWR | libc::O_TMPFILE) as u64), None);
     }
     #[test]
     fn magic_links_are_refused_and_a_pinned_target_survives_replacement() {

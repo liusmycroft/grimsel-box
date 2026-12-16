@@ -1281,7 +1281,7 @@ mod tests {
             }
         }
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         #[tokio::test]
         async fn execute_refuses_callback_enabling_native_after_preparation() {
             let root = tempfile::tempdir_in("/var/tmp").expect("configuration directory");

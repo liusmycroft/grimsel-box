@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use crate::{PolicyEngine, PolicyError};
 
+const STOP_WAIT: Duration = Duration::from_secs(1);
+
 /// Completed flush calls, including the final call after an explicit shutdown.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HistoryFlushSnapshot {
@@ -75,9 +77,11 @@ impl HistoryFlusher {
         if self.closed {
             return Ok(self.snapshot());
         }
-        self.worker.finish(final_flush);
+        let joined = self.worker.finish(final_flush);
         self.closed = true;
-        self.engine.release_history_flusher();
+        if joined {
+            self.engine.release_history_flusher();
+        }
         let state = self.snapshot();
         match &state.last_error {
             Some(error) => Err(PolicyError::Evaluation(format!(
@@ -133,11 +137,27 @@ impl Worker {
         })
     }
 
-    fn finish(&mut self, final_flush: bool) {
+    fn finish(&mut self, final_flush: bool) -> bool {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        let Some(join) = self.join.take() else { return };
+        let Some(join) = self.join.take() else {
+            return true;
+        };
+        if !final_flush {
+            let deadline = Instant::now() + STOP_WAIT;
+            while !join.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if !join.is_finished() {
+                record(
+                    &self.stats,
+                    STOP_WAIT,
+                    Err("history flush worker did not stop within the shutdown bound".to_string()),
+                );
+                return false;
+            }
+        }
         if join.join().is_err() {
             record(
                 &self.stats,
@@ -148,6 +168,7 @@ impl Worker {
         if final_flush {
             perform(&self.flush, &self.stats, true);
         }
+        true
     }
 }
 
@@ -357,5 +378,43 @@ mod tests {
     #[test]
     fn a_zero_timer_interval_is_rejected() {
         assert!(Worker::start(Duration::ZERO, Arc::new(|_| Ok(()))).is_err());
+    }
+
+    #[test]
+    fn stop_does_not_deadlock_when_flush_callback_stalls() {
+        let (started, began) = mpsc::channel();
+        let (release, unblock) = mpsc::channel();
+        let unblock = Mutex::new(unblock);
+        let mut worker = Worker::start(
+            Duration::from_millis(10),
+            Arc::new(move |_| {
+                let _ = started.send(());
+                let _ = unblock
+                    .lock()
+                    .expect("release lock")
+                    .recv_timeout(Duration::from_secs(10));
+                Ok(())
+            }),
+        )
+        .expect("starts");
+        began
+            .recv_timeout(Duration::from_secs(2))
+            .expect("flush callback entered");
+        let begin = Instant::now();
+        assert!(!worker.finish(false), "stalled worker must not join");
+        assert!(
+            begin.elapsed() < Duration::from_secs(4),
+            "stop must return within the shutdown bound"
+        );
+        let state = snapshot(&worker.stats);
+        assert_eq!(state.failures, 1);
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|message| message.contains("did not stop within the shutdown bound")),
+            "{state:?}"
+        );
+        let _ = release.send(());
     }
 }

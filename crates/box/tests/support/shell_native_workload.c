@@ -1,7 +1,8 @@
-/* Direct ARM64 calls for the Shell/native comparison suite. */
+/* Direct Linux calls for the Shell/native comparison suite. */
 #include <asm/unistd.h>
 #include <fcntl.h>
 
+#if defined(__aarch64__)
 static long call(long n, long a, long b, long c, long d) {
     register long x0 __asm__("x0") = a;
     register long x1 __asm__("x1") = b;
@@ -11,6 +12,21 @@ static long call(long n, long a, long b, long c, long d) {
     __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
     return x0;
 }
+#elif defined(__x86_64__)
+static long call(long n, long a, long b, long c, long d) {
+    long ret;
+    register long r10 __asm__("r10") = d;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+#else
+#error "unsupported architecture"
+#endif
 
 static void finish(long code) {
     call(__NR_exit, code, 0, 0, 0);
@@ -86,4 +102,8 @@ void native_main(long *stack) {
     finish(0);
 }
 
+#if defined(__aarch64__)
 __asm__(".global _start\n_start:\nmov x0, sp\nbl native_main\n");
+#elif defined(__x86_64__)
+__asm__(".global _start\n_start:\nmov %rsp, %rdi\nand $-16, %rsp\ncall native_main\n");
+#endif

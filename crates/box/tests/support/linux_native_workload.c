@@ -1,9 +1,11 @@
-/* A static ARM64 workload. Each operation calls Linux directly, without Shell. */
+/* A static Linux workload. Each operation calls Linux directly, without Shell. */
 #include <asm/unistd.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <sys/vfs.h>
 
+#if defined(__aarch64__)
+#define KERNEL_O_LARGEFILE 0400000
 static long invoke(long n, long a, long b, long c, long d, long e) {
     register long x0 __asm__("x0") = a;
     register long x1 __asm__("x1") = b;
@@ -14,6 +16,23 @@ static long invoke(long n, long a, long b, long c, long d, long e) {
     __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "memory");
     return x0;
 }
+#elif defined(__x86_64__)
+#define KERNEL_O_LARGEFILE 0100000
+static long invoke(long n, long a, long b, long c, long d, long e) {
+    long ret;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+#else
+#error "unsupported architecture"
+#endif
 
 static void check_filesystem_information(const char *path) {
     struct statfs information;
@@ -175,6 +194,60 @@ void native_main(long *stack) {
             if (result < 0 && result != -95) invoke(__NR_exit, 108, 0, 0, 0, 0);
             argv[4] = result >= 0 ? "allow" : "deny";
         }
+    } else if (op == 'X') {
+#if defined(__x86_64__)
+        char sub = argv[1][1];
+        if (sub == 'd') {
+            result = invoke(__NR_unlink, (long)path, 0, 0, 0, 0);
+        } else if (sub == 'k') {
+            result = invoke(__NR_rmdir, (long)path, 0, 0, 0, 0);
+        } else if (sub == 'm') {
+            result = invoke(__NR_rename, (long)path, (long)argv[3], 0, 0, 0);
+        } else if (sub == 'j') {
+            long mode = 0755;
+            if (argv[1][2] == '1') mode |= 01000;
+            if (argv[1][2] == '2') mode |= 02000;
+            result = invoke(__NR_mkdir, (long)path, mode, 0, 0, 0);
+        } else if (sub == 's') {
+            result = invoke(__NR_symlink, (long)argv[3], (long)path, 0, 0, 0);
+        } else {
+            long flags = O_RDONLY | O_CLOEXEC;
+            long mode = 0;
+            const char *target_path = path;
+            if (sub == 'w') flags = O_WRONLY | O_TRUNC | O_CLOEXEC;
+            if (sub == 'c' || sub == '1' || sub == '2') {
+                flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
+                mode = 0600;
+                if (sub == '1') mode |= 01000;
+                if (sub == '2') mode |= 02000;
+            }
+            if (sub == 'e') {
+                flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+                target_path = parent;
+            }
+            result = invoke(__NR_open, (long)target_path, flags, mode, 0, 0);
+            if (result >= 0) {
+                int valid = 1;
+                if (sub == 'r') {
+                    char bytes[16];
+                    long count = invoke(__NR_read, result, (long)bytes, sizeof(bytes), 0, 0);
+                    static const char expected[] = "original\n";
+                    valid = count == sizeof(expected) - 1;
+                    for (int i = 0; i < (int)(sizeof(expected) - 1); i++) valid = valid && bytes[i] == expected[i];
+                } else if (sub == 'e') {
+                    char entries[1024];
+                    valid = invoke(__NR_getdents64, result, (long)entries, sizeof(entries), 0, 0) > 0;
+                } else {
+                    static const char bytes[] = "native workload wrote\n";
+                    valid = invoke(__NR_write, result, (long)bytes, sizeof(bytes) - 1, 0, 0) == sizeof(bytes) - 1;
+                }
+                invoke(__NR_close, result, 0, 0, 0, 0);
+                if (!valid) result = -1;
+            }
+        }
+#else
+        result = -ENOSYS;
+#endif
     } else if (op == 't') {
         result = temporary_workload(argv);
         if (result < -99) {
@@ -227,11 +300,11 @@ void native_main(long *stack) {
         if (op == 'c' && argv[1][1] == '4') mode |= 04000;
         if (op == 'a') flags = O_WRONLY | O_APPEND | O_CLOEXEC;
         if (op == 'r' || op == 'q' || op == 'u' || op == 'v') flags = O_RDONLY | O_CLOEXEC;
-        if (op == 'q') flags |= O_NOCTTY | 0400000;
+        if (op == 'q') flags |= O_NOCTTY | KERNEL_O_LARGEFILE;
         if (op == 'p') flags &= ~O_CLOEXEC;
         if (op == 'n') flags |= O_NOFOLLOW;
         if (op == 'b') flags |= O_NONBLOCK;
-        if (op == 'l' && argv[1][1] == 'a') flags |= 0400000;
+        if (op == 'l' && argv[1][1] == 'a') flags |= KERNEL_O_LARGEFILE;
         if (op == 'e') flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
         if (op == 'h') flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
         result = invoke(__NR_openat, directory, (long)(op == 'u' ? "/dev/urandom" : op == 'v' ? "/proc/self/stat" : path), flags, mode, 0);
@@ -286,4 +359,8 @@ void native_main(long *stack) {
     __builtin_unreachable();
 }
 
+#if defined(__aarch64__)
 __asm__(".global _start\n_start:\nmov x0, sp\nbl native_main\n");
+#elif defined(__x86_64__)
+__asm__(".global _start\n_start:\nmov %rsp, %rdi\nand $-16, %rsp\ncall native_main\n");
+#endif

@@ -962,7 +962,7 @@ impl ExperimentalFeatures {
                 all(target_os = "macos", feature = "native-filesystem-policy"),
                 all(
                     target_os = "linux",
-                    target_arch = "aarch64",
+                    any(target_arch = "aarch64", target_arch = "x86_64"),
                     feature = "native-filesystem-policy"
                 )
             ))
@@ -2473,7 +2473,7 @@ native-filesystem-policy = false
         ] {
             let text = format!("{base}{extra}");
             let parsed = ConfigFile::parse(&text, Path::new("box.toml"));
-            let file = if cfg!(target_arch = "aarch64") {
+            let file = if cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
                 parsed.unwrap()
             } else {
                 assert!(matches!(
@@ -2839,7 +2839,7 @@ native-filesystem-policy = false
             all(target_os = "macos", feature = "native-filesystem-policy"),
             all(
                 target_os = "linux",
-                target_arch = "aarch64",
+                any(target_arch = "aarch64", target_arch = "x86_64"),
                 feature = "native-filesystem-policy"
             )
         )) {
@@ -6402,5 +6402,66 @@ heartbeat_interval_secs = 15
             local_checked_policy.is_some(),
             "local mode must still load its local policy.dw"
         );
+    }
+
+    #[test]
+    fn remote_grimsel_mode_accepts_native_filesystem_policy_on_supported_builds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        let box_dir = dir.path().join("box-state");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+
+        let cfg = dir.path().join("remote-native.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "name = \"remote-native\"\nbox_dir = {:?}\n\
+                 [experimental-features]\nnative-filesystem-policy = true\n\
+                 [grimsel]\nurl = \"http://127.0.0.1:8080\"\nagent_id = \"agent-01\"\n\
+                 group_id = \"team-dev\"\n",
+                box_dir
+            ),
+        )
+        .expect("write remote native config");
+
+        let parsed = RunContract::read(&cfg, &workspace);
+        if cfg!(any(
+            all(target_os = "macos", feature = "native-filesystem-policy"),
+            all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64"),
+                feature = "native-filesystem-policy"
+            )
+        )) {
+            let contract = parsed.expect("remote grimsel + native filesystem policy must validate");
+            contract
+                .validate_declared_directory()
+                .expect("remote mode skips missing local policy.dw");
+            let (mut root, _lock) =
+                crate::record::layout::BoxRoot::lock_directory(contract.box_directory())
+                    .expect("lock box");
+            root.settle_identity(None).expect("settle box identity");
+            let request = contract
+                .into_request(&root)
+                .expect("build remote native request");
+            assert!(request.policy.is_none());
+            assert!(request.grimsel.is_some());
+            assert!(request.record.experimental_features.native_filesystem_policy);
+            assert_eq!(request.record.version, GRIMSEL_RECORD_VERSION);
+            let serialized = request.record.to_toml().expect("serialize record");
+            let round_tripped =
+                Record::parse(&serialized, Path::new("record.toml")).expect("parse record");
+            assert_eq!(round_tripped, request.record);
+        } else {
+            let Err(error) = parsed else {
+                panic!("build without feature must refuse native policy");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("experimental feature `native-filesystem-policy` requires"),
+                "unexpected error: {error}"
+            );
+        }
     }
 }

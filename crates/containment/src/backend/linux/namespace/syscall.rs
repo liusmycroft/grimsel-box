@@ -2044,4 +2044,51 @@ mod tests {
             "got {error:?}"
         );
     }
+
+    #[cfg(feature = "native-filesystem-policy")]
+    #[test]
+    fn native_filesystem_notification_filter_intercepts_every_covered_syscall() {
+        let filters = SyscallPolicy::for_config(&Network::Blocked)
+            .with_native_filesystem(true)
+            .compile()
+            .expect("native filesystem filters compile");
+        let required: &[libc::c_long] = &[
+            libc::SYS_statfs,
+            libc::SYS_openat,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_open,
+            libc::SYS_unlinkat,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_unlink,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_rmdir,
+            libc::SYS_renameat,
+            libc::SYS_renameat2,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_rename,
+            libc::SYS_mkdirat,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_mkdir,
+            libc::SYS_symlinkat,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_symlink,
+            libc::SYS_truncate,
+        ];
+        for number in required {
+            let number = u32::try_from(*number).expect("syscall numbers are small");
+            assert!(
+                filters
+                    .filesystem_queries
+                    .iter()
+                    .any(|instruction| instruction.k == number),
+                "native notification filter omits syscall {number}"
+            );
+        }
+        assert!(
+            filters
+                .filesystem_queries
+                .iter()
+                .any(|instruction| instruction.k == libc::SECCOMP_RET_USER_NOTIF)
+        );
+    }
 }

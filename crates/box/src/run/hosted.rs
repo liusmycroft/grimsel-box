@@ -850,7 +850,19 @@ impl HostedBox {
             None
         } else {
             let interval = std::time::Duration::from_secs(1);
-            policy.set_periodic_history(1_000, interval)?;
+            let max_events = {
+                #[cfg(all(target_os = "linux", box_native_test_faults))]
+                if std::env::var("BOX_NATIVE_TEST_FAULT").as_deref() == Ok("request-storage") {
+                    1
+                } else {
+                    1_000
+                }
+                #[cfg(not(all(target_os = "linux", box_native_test_faults)))]
+                {
+                    1_000
+                }
+            };
+            policy.set_periodic_history(max_events, interval)?;
             Some(policy.start_history_flusher(interval)?)
         };
 
