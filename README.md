@@ -54,6 +54,11 @@ cargo build --locked --release -p strands-box -p strands-box-containment --featu
 # Build Box CLI (`box`) and Box Core helpers into target/debug
 cargo build --locked -p strands-box-cli -p strands-box -p strands-box-containment \
   --bin box --bin strands-box --bin strands-box-sock-alias --bin strands-box-contain-trampoline
+
+# Optional: build Box CLI (`box`) and helpers with experimental native filesystem policy
+cargo build --locked -p strands-box-cli -p strands-box -p strands-box-containment \
+  --features native-filesystem-policy \
+  --bin box --bin strands-box --bin strands-box-sock-alias --bin strands-box-contain-trampoline
 ```
 
 If [`just`](https://github.com/casey/just) is installed, you can also run `just release` or `just build-cli`.

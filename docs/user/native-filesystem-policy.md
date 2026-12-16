@@ -41,7 +41,8 @@ Signed macOS release artifacts include the experiment's code; unsigned build art
 Linux ARM64 and Linux x86-64 builds support this feature when compiled with `native-filesystem-policy`.
 Builds without that Cargo feature refuse the setting during configuration validation, before creating Box state or starting a workload.
 
-The host must support seccomp user notifications, descriptor injection, BPF Linux Security Module hooks, and BPF type information.
+The host must support seccomp user notifications, descriptor injection, active BPF Linux Security Module hooks, BPF type information, and thread-level process descriptors (`PIDFD_THREAD`, Linux 6.9 or later).
+`/sys/kernel/security/lsm` must include `bpf` (for example, by booting the kernel with `bpf` in `lsm=`), and `pidfd_open` with `O_EXCL` (`PIDFD_THREAD`) must succeed; Box checks both before loading BPF programs or creating Box state and fails closed if either is absent.
 BPF lets Box attach the checks that prevent delete and rename from affecting a replacement file.
 The checks use the kernel's file identity while the filesystem operation holds its locks.
 Testing used Amazon Linux 2023 on ARM64 with kernel `6.12.111-136.204.amzn2023.aarch64` and Ubuntu 24.04.5 LTS on x86-64 with kernel `7.0.0-1021-gcp`.

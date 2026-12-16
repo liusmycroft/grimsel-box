@@ -54,6 +54,11 @@ cargo build --locked --release -p strands-box -p strands-box-containment --featu
 # 编译 Box CLI（box）与 Box Core 辅助二进制到 target/debug
 cargo build --locked -p strands-box-cli -p strands-box -p strands-box-containment \
   --bin box --bin strands-box --bin strands-box-sock-alias --bin strands-box-contain-trampoline
+
+# 可选：启用实验性原生文件系统策略编译 Box CLI（box）与辅助二进制
+cargo build --locked -p strands-box-cli -p strands-box -p strands-box-containment \
+  --features native-filesystem-policy \
+  --bin box --bin strands-box --bin strands-box-sock-alias --bin strands-box-contain-trampoline
 ```
 
 如已安装 [`just`](https://github.com/casey/just)，也可直接使用 `just release` 或 `just build-cli`。

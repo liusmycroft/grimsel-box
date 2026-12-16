@@ -1,7 +1,7 @@
 //! The Linux namespace launcher backend.
 
 pub(crate) mod authority;
-mod filesystem_queries;
+pub(crate) mod filesystem_queries;
 #[cfg(feature = "native-filesystem-policy")]
 mod native_filesystem;
 pub(crate) mod netns;

@@ -5,7 +5,7 @@ A system call filter limits the operations that the workload can request from th
 
 The [platform comparison](platform-differences.md) states configuration differences and startup results.
 For installation, see [getting started](../user/getting-started.md#step-1-download-box).
-This page covers ARM64, the 64-bit Arm architecture.
+This page covers Linux ARM64 (64-bit Arm) and Linux x86-64.
 
 ## Where enforcement runs
 
@@ -158,7 +158,7 @@ A read grant does not make programs executable, except in the loader directories
 Linux mounts those directories readable and executable so their shared libraries can load.
 This also permits execution of programs in those directories.
 
-On ARM64, the recognized paths are `/lib64`, `/usr/lib64`, `/lib/aarch64-linux-gnu`, `/usr/lib/aarch64-linux-gnu`, `/lib`, and `/usr/lib`.
+On ARM64 and x86-64, the recognized paths are `/lib64`, `/usr/lib64`, `/lib/aarch64-linux-gnu`, `/usr/lib/aarch64-linux-gnu`, `/lib/x86_64-linux-gnu`, `/usr/lib/x86_64-linux-gnu`, `/lib`, and `/usr/lib`.
 Box compares their resolved directory identities with the granted directory.
 After combining overlapping grants, Box refuses a writable, executable mount without an explicit execution grant covering its source.
 This includes a loader-directory read combined with a write on the same directory or an ancestor.

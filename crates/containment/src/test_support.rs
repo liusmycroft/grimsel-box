@@ -175,3 +175,101 @@ impl MockContainment {
         self.inner.records.lock().expect("mock lock").clone()
     }
 }
+
+/// Compiled production native-filesystem seccomp notification filter for Linux end-to-end tests.
+#[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
+pub struct NativeFilesystemNotificationFilter {
+    program: seccompiler::BpfProgram,
+}
+
+#[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
+impl NativeFilesystemNotificationFilter {
+    /// Compile the production `SyscallPolicy` notification filter with native filesystem enabled.
+    pub fn compile() -> Result<Self, ContainmentError> {
+        let filters = crate::backend::linux::namespace::syscall::SyscallPolicy::for_config(
+            &crate::Network::Blocked,
+        )
+        .with_native_filesystem(true)
+        .compile()?;
+        Ok(Self {
+            program: filters.filesystem_queries,
+        })
+    }
+
+    /// Install the compiled notification filter into the calling thread and return its listener.
+    ///
+    /// The caller must set `PR_SET_NO_NEW_PRIVS` before invoking this method.
+    pub fn install_listener(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+        crate::backend::linux::namespace::filesystem_queries::create_listener(&self.program)
+    }
+}
+
+/// Receive one pending native-filesystem seccomp notification and forward it over `socket` using
+/// the production 80-byte little-endian frame protocol.
+///
+/// Returns `Ok(true)` after forwarding one notification, or `Ok(false)` once all filtered tasks exit.
+#[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
+pub fn forward_next_native_notification(
+    socket: &std::os::unix::net::UnixStream,
+    listener: std::os::fd::RawFd,
+) -> std::io::Result<bool> {
+    use std::io;
+    loop {
+        let mut poll = libc::pollfd {
+            fd: listener,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll receives one initialized writable pollfd structure.
+        let ready = unsafe { libc::poll(&mut poll, 1, 50) };
+        if ready == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(error);
+        }
+        if ready == 0 {
+            continue;
+        }
+        if poll.revents & libc::POLLNVAL != 0 {
+            return Err(io::Error::other(
+                "notification listener closed unexpectedly",
+            ));
+        }
+        if poll.revents & libc::POLLIN == 0 {
+            if poll.revents & libc::POLLHUP != 0 {
+                return Ok(false);
+            }
+            continue;
+        }
+        // SAFETY: kernel requires seccomp_notif to start zero-initialized.
+        let mut notif: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+        // SAFETY: notif matches the kernel ioctl layout and remains writable for the call.
+        if unsafe { libc::ioctl(listener, libc::SECCOMP_IOCTL_NOTIF_RECV, &mut notif) } == -1 {
+            let error = io::Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::EINTR)) {
+                continue;
+            }
+            return Err(error);
+        }
+        if !crate::backend::linux::namespace::filesystem_queries::is_native_operation(notif.data.nr)
+        {
+            return Err(io::Error::other(format!(
+                "unexpected non-native notification syscall {}",
+                notif.data.nr
+            )));
+        }
+        loop {
+            match crate::backend::linux::namespace::filesystem_queries::forward_request(
+                socket, &notif,
+            ) {
+                Ok(()) => return Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}

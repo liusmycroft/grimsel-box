@@ -26,7 +26,19 @@ export NATIVE_TEST_ROOT=${NATIVE_TEST_ROOT:-$(mktemp -d /var/tmp/box-native-test
 mkdir -p "$NATIVE_TEST_ROOT"
 echo "Native test fixtures: $NATIVE_TEST_ROOT"
 # Cargo invokes this runner for tests, while builds retain the caller's privileges.
-export "$runner_var=sudo -n setpriv --reuid=$(id -u) --regid=$(id -g) --clear-groups --bounding-set=-all,+bpf,+perfmon --inh-caps=-all,+bpf,+perfmon --ambient-caps=-all,+bpf,+perfmon --no-new-privs env NATIVE_TEST_ROOT=$NATIVE_TEST_ROOT"
+caps=$(setpriv --list-caps)
+if grep -qx 'bpf' <<<"$caps"; then
+    cap_bpf="bpf"
+else
+    cap_bpf="cap_39"
+fi
+if grep -qx 'perfmon' <<<"$caps"; then
+    cap_perfmon="perfmon"
+else
+    cap_perfmon="cap_38"
+fi
+loader_caps="-all,+${cap_bpf},+${cap_perfmon}"
+export "$runner_var=sudo -n setpriv --reuid=$(id -u) --regid=$(id -g) --clear-groups --bounding-set=$loader_caps --inh-caps=$loader_caps --ambient-caps=$loader_caps --no-new-privs env NATIVE_TEST_ROOT=$NATIVE_TEST_ROOT"
 unset CARGO_ENCODED_RUSTFLAGS
 export RUSTFLAGS="--cfg box_native_kernel_tests"
 cargo build --locked --target "$target" -p strands-box -p strands-box-containment --all-features

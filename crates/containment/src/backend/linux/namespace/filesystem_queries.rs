@@ -30,7 +30,7 @@ pub(super) fn install(program: &seccompiler::BpfProgram, control: &UnixStream) -
     confirm_handoff(control)
 }
 
-pub(super) fn create_listener(program: &seccompiler::BpfProgram) -> io::Result<OwnedFd> {
+pub(crate) fn create_listener(program: &seccompiler::BpfProgram) -> io::Result<OwnedFd> {
     // SAFETY: zero initializes the kernel output structure.
     let mut sizes: libc::seccomp_notif_sizes = unsafe { zeroed() };
     // SAFETY: the kernel receives space for the structure selected by this operation.
@@ -269,7 +269,7 @@ fn serve(
     }
 }
 
-fn is_native_operation(number: i32) -> bool {
+pub(crate) fn is_native_operation(number: i32) -> bool {
     #[cfg(feature = "native-filesystem-policy")]
     {
         super::native_filesystem::OPERATIONS.contains(&(number as libc::c_long))
@@ -282,7 +282,10 @@ fn is_native_operation(number: i32) -> bool {
 }
 
 /// Forward one fixed-size, little-endian request without waiting for policy evaluation.
-fn forward_request(socket: &UnixStream, request: &libc::seccomp_notif) -> io::Result<()> {
+pub(crate) fn forward_request(
+    socket: &UnixStream,
+    request: &libc::seccomp_notif,
+) -> io::Result<()> {
     let mut bytes = [0_u8; 80];
     bytes[0..8].copy_from_slice(&request.id.to_le_bytes());
     bytes[8..12].copy_from_slice(&request.pid.to_le_bytes());

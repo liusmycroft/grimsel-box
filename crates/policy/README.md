@@ -557,8 +557,11 @@ Keep the guard alive while producers can submit events. Stop and join those prod
 before calling `shutdown`; shutdown wakes and joins the timer, then flushes once.
 It returns any observed flush error, even if a later retry succeeds. Dropping the guard
 also joins it and normally flushes, but can only report errors to stderr. If producers
-cannot stop, `stop` joins the timer without an additional final flush. It still reports
-earlier timer failures; it does not establish that pending history reached disk.
+cannot stop, `stop` waits up to one second to join the timer without an additional final flush.
+It still reports earlier timer failures; it does not establish that pending history reached disk.
+If a flush call is still running when `stop` reaches its timeout, `stop` returns an error without
+blocking indefinitely; the background worker retains its engine ownership lease until that thread
+exits, at which point ownership clears automatically so another flusher can be started.
 
 A one-second interval is a polling target. The worker waits another interval after each
 flush completes. Scheduling, lock waits, and storage latency can extend persistence delay. A process crash before a completed flush can lose pending

@@ -12,7 +12,7 @@ Check the [Linux requirements](./linux-requirements.md) for required libraries, 
 
 Use the [configuration reference](./config.md) to configure Box.
 
-[Native filesystem policy](./native-filesystem-policy.md) is macOS-only. A Linux build refuses a `box.toml` that enables it.
+[Native filesystem policy](./native-filesystem-policy.md) is optional and requires a build compiled with `native-filesystem-policy`, active BPF LSM and `PIDFD_THREAD` kernel support, and `CAP_BPF` plus `CAP_PERFMON` on Linux. Standard Linux builds without that feature refuse a `box.toml` that enables it.
 
 <a id="shared-requirements"></a>
 ## Shared requirements

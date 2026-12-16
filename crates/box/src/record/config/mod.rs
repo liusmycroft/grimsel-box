@@ -6446,7 +6446,12 @@ heartbeat_interval_secs = 15
                 .expect("build remote native request");
             assert!(request.policy.is_none());
             assert!(request.grimsel.is_some());
-            assert!(request.record.experimental_features.native_filesystem_policy);
+            assert!(
+                request
+                    .record
+                    .experimental_features
+                    .native_filesystem_policy
+            );
             assert_eq!(request.record.version, GRIMSEL_RECORD_VERSION);
             let serialized = request.record.to_toml().expect("serialize record");
             let round_tripped =

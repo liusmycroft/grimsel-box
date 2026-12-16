@@ -328,7 +328,7 @@ when { context.input.path == "~/workspace/protected.txt" };
             )
         };
         let command = vec!["/bin/bash".to_owned(), "-c".to_owned(), script];
-        let mut config = format!(
+        let config = format!(
             "name = \"four-group-{group}\"\nbox_dir = {}\npolicy = \"policy.dw\"\n\
              [experimental-features]\nnative-filesystem-policy = {native_enabled}\n\
              [agent]\ncommand = {}\nworkspace = {}\n\
@@ -339,19 +339,6 @@ when { context.input.path == "~/workspace/protected.txt" };
             quote(&workspace),
             quote(&workload),
         );
-        if group == 'D' {
-            config = format!(
-                "name = \"four-group-{group}\"\nbox_dir = {}\npolicy = \"policy.dw\"\n\
-                 [experimental-features]\nnative-filesystem-policy = false\n\
-                 [agent]\ncommand = {}\nworkspace = {}\n\
-                 [agent.filesystem]\nread = [{}]\nexec = [{}]\n",
-                quote(&root.join("state")),
-                toml_array(&command),
-                quote(&workspace),
-                quote(&workspace),
-                quote(&workload),
-            );
-        }
         std::fs::write(root.join("box.toml"), config).unwrap();
         let output = run_box(&root.join("box.toml"), &root, &workspace);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -411,20 +398,34 @@ when { context.input.path == "~/workspace/protected.txt" };
     }
 }
 
+fn find_in_path(program: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 #[test]
 fn agent_launched_java_and_native_python_and_monty_and_shell_enforce_dogwood_read_policy() {
-    let java_path = std::process::Command::new("which")
-        .arg("java")
-        .output()
-        .expect("check java");
-    assert!(
-        java_path.status.success(),
-        "OpenJDK must be installed for Java native policy verification"
-    );
-    let java_bin =
-        std::fs::canonicalize(String::from_utf8(java_path.stdout).unwrap().trim()).unwrap();
-    let java_home = java_bin.parent().unwrap().parent().unwrap().to_path_buf();
-    let python_bin = std::fs::canonicalize("/usr/bin/python3").unwrap();
+    let java_raw = find_in_path("java")
+        .expect("OpenJDK `java` must be on PATH for Java native policy verification");
+    let java_bin = std::fs::canonicalize(&java_raw).expect("canonicalize java binary");
+    let java_bin_dir = java_bin.parent().expect("java bin directory");
+    let java_home = java_bin_dir
+        .parent()
+        .expect("java home directory")
+        .to_path_buf();
+    let javac_bin = [java_bin_dir.join("javac")]
+        .into_iter()
+        .find(|p| p.is_file())
+        .or_else(|| find_in_path("javac"))
+        .expect("OpenJDK `javac` must be beside java or on PATH");
+    let python_raw = find_in_path("python3").unwrap_or_else(|| PathBuf::from("/usr/bin/python3"));
+    let python_bin = std::fs::canonicalize(&python_raw).expect("canonicalize python3 binary");
 
     let root = test_root();
     let workspace = root.join("workspace");
@@ -437,16 +438,19 @@ fn agent_launched_java_and_native_python_and_monty_and_shell_enforce_dogwood_rea
     let java_source = workspace.join("Reader.java");
     std::fs::write(
         &java_source,
-        r#"import java.nio.file.Files;
+        r#"import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 public class Reader {
     public static void main(String[] args) {
         for (String p : args) {
+            Path target = Paths.get(p);
             try {
-                String body = Files.readString(Path.of(p)).trim();
-                System.out.println("JAVA_OK:" + Path.of(p).getFileName() + ":" + body);
+                String body = new String(Files.readAllBytes(target), StandardCharsets.UTF_8).trim();
+                System.out.println("JAVA_OK:" + target.getFileName() + ":" + body);
             } catch (Exception e) {
-                System.out.println("JAVA_DENIED:" + Path.of(p).getFileName() + ":" + e.getClass().getSimpleName());
+                System.out.println("JAVA_DENIED:" + target.getFileName() + ":" + e.getClass().getSimpleName());
             }
         }
     }
@@ -454,7 +458,7 @@ public class Reader {
 "#,
     )
     .unwrap();
-    let compile = Command::new("javac").arg(&java_source).output().unwrap();
+    let compile = Command::new(&javac_bin).arg(&java_source).output().unwrap();
     assert!(
         compile.status.success(),
         "javac failed: {}",
@@ -469,8 +473,8 @@ when { context.input.path == "~/workspace/protected.txt" };
     std::fs::write(root.join("policy.dw"), policy).unwrap();
 
     // Agent (/bin/bash) launches:
-    // 1. Java (OpenJDK 21) child process reading public.txt and protected.txt
-    // 2. Native Python (/usr/bin/python3, bypassing Monty alias) reading both files
+    // 1. Java child process reading public.txt and protected.txt
+    // 2. Native Python (bypassing Monty alias) reading both files
     // 3. Hosted Monty (python3 alias) reading both files
     // 4. Hosted Strands Shell (zsh alias) reading both files
     let script = format!(
@@ -507,18 +511,49 @@ fi
         prot = protected.display(),
     );
     let command = vec!["/bin/bash".to_owned(), "-c".to_owned(), script];
+    let mut read_grants = vec![
+        workspace.display().to_string(),
+        java_home.display().to_string(),
+    ];
+    for candidate in [
+        PathBuf::from("/usr/lib"),
+        PathBuf::from("/usr/lib64"),
+        java_home.join("conf"),
+    ] {
+        if candidate.exists() {
+            read_grants.push(candidate.display().to_string());
+        }
+        if let Ok(resolved) = std::fs::canonicalize(&candidate) {
+            read_grants.push(resolved.display().to_string());
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/etc") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("java-"))
+                && path.exists()
+            {
+                read_grants.push(path.display().to_string());
+            }
+        }
+    }
+    read_grants.sort();
+    read_grants.dedup();
     std::fs::write(
         root.join("box.toml"),
         format!(
             "name = \"x86-multi-runtime\"\nbox_dir = {}\npolicy = \"policy.dw\"\n\
              [experimental-features]\nnative-filesystem-policy = true\n\
              [agent]\ncommand = {}\nworkspace = {}\n\
-             [agent.filesystem]\nread = [{}, \"/usr/lib\", \"/etc/java-21-openjdk\"]\n\
+             [agent.filesystem]\nread = {}\n\
              exec = [{}, {}]\n",
             quote(&root.join("state")),
             toml_array(&command),
             quote(&workspace),
-            quote(&workspace),
+            toml_array(&read_grants),
             quote(&java_home),
             quote(&python_bin),
         ),

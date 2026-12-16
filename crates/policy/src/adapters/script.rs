@@ -299,7 +299,7 @@ impl<'p> ScriptPolicyInterceptor<'p> {
                     removal
                 },
             )
-            .map_err(ScriptRefusal::Denied)?;
+            .map_err(|refusal| ScriptRefusal::Denied(refusal.decision))?;
 
         let permit = ScriptPermit {
             policy: self.policy,

@@ -87,7 +87,6 @@ impl AuthorityBackend {
         }
     }
 
-    #[cfg(any(test, feature = "script-adapter", feature = "shell-adapter"))]
     fn discard_in_flight(&self, request_id: &RequestId) {
         if let Self::Remote(remote) = self {
             remote.discard_in_flight(request_id);
@@ -284,13 +283,39 @@ impl AuthorityBackend {
     }
 }
 
+/// One policy verdict recorded during a two-path filesystem admission.
+#[derive(Debug, Clone)]
+pub struct FsPairDecision {
+    /// `true` when this leg targeted the destination path; `false` for the source path.
+    pub on_destination: bool,
+    /// Filesystem operation checked by this leg.
+    pub operation: crate::FsOperation,
+    /// Policy verdict returned for this leg.
+    pub decision: Decision,
+}
+
 /// Request identifiers admitted across all legs of a two-path filesystem operation.
-#[cfg(any(test, feature = "script-adapter", feature = "shell-adapter"))]
-pub(crate) struct AdmittedFsPair {
-    pub(crate) source_move_id: RequestId,
-    pub(crate) source_read_id: RequestId,
-    pub(crate) removal_id: Option<RequestId>,
-    pub(crate) destination_id: RequestId,
+#[derive(Debug)]
+pub struct AdmittedFsPair {
+    /// Confirmed request identifier for the source move leg.
+    pub source_move_id: RequestId,
+    /// Confirmed request identifier for the source read leg.
+    pub source_read_id: RequestId,
+    /// Confirmed request identifier for the optional destination removal leg.
+    pub removal_id: Option<RequestId>,
+    /// Confirmed request identifier for the destination move leg.
+    pub destination_id: RequestId,
+    /// Policy verdicts evaluated across the admitted legs in evaluation order.
+    pub decisions: Vec<FsPairDecision>,
+}
+
+/// Denial returned when any leg of a two-path filesystem operation is refused.
+#[derive(Debug, Clone)]
+pub struct DeniedFsPair {
+    /// The denying verdict that stopped admission.
+    pub decision: Decision,
+    /// Policy verdicts evaluated up to and including `decision`, in evaluation order.
+    pub decisions: Vec<FsPairDecision>,
 }
 
 /// One durable policy authority (local Dogwood or remote `grimsel`).
@@ -357,13 +382,7 @@ impl PolicyEngine {
                     "a history flush worker already owns this engine".to_string(),
                 )
             })?;
-        match crate::history_flush::HistoryFlusher::start(Arc::clone(self), interval) {
-            Ok(worker) => Ok(worker),
-            Err(error) => {
-                self.release_history_flusher();
-                Err(error)
-            }
-        }
+        crate::history_flush::HistoryFlusher::start(Arc::clone(self), interval)
     }
 
     pub(crate) fn release_history_flusher(&self) {
@@ -482,9 +501,16 @@ impl PolicyEngine {
     }
 
     /// Releases a tracked remote in-flight slot that will receive no further outcomes.
+    ///
+    /// No-op for local policy engines.
+    pub fn discard_in_flight_request(&self, request_id: &RequestId) {
+        self.authority.discard_in_flight(request_id);
+    }
+
+    /// Releases a tracked remote in-flight slot that will receive no further outcomes.
     #[cfg(any(test, feature = "script-adapter", feature = "shell-adapter"))]
     pub(crate) fn discard_in_flight(&self, request_id: &RequestId) {
-        self.authority.discard_in_flight(request_id);
+        self.discard_in_flight_request(request_id);
     }
 
     #[cfg(test)]
@@ -820,8 +846,7 @@ impl PolicyEngine {
     /// Admit a two-path filesystem operation (`Rename` or `Symlink`), correlating all four legs
     /// with a shared `move_id`, `move_src`, `move_dst`, and file metadata when running in remote
     /// `grimsel` mode.
-    #[cfg(any(test, feature = "script-adapter", feature = "shell-adapter"))]
-    pub(crate) fn admit_fs_pair(
+    pub fn admit_fs_pair(
         &self,
         governed: &GovernedBox,
         principal: &Principal,
@@ -829,7 +854,8 @@ impl PolicyEngine {
         destination: &crate::ApprovedPath,
         pair_operation: crate::FsOperation,
         destination_removal: impl FnOnce(&Path) -> Option<crate::FsOperation>,
-    ) -> Result<AdmittedFsPair, Decision> {
+    ) -> Result<AdmittedFsPair, DeniedFsPair> {
+        let mut decisions = Vec::new();
         if let AuthorityBackend::Remote(remote) = &self.authority
             && pair_operation == crate::FsOperation::Rename
         {
@@ -843,7 +869,16 @@ impl PolicyEngine {
                         P0202,
                         "invalid remote rename source path: {reason}; denying"
                     );
-                    return Err(Decision::internal_fault());
+                    let fault = Decision::internal_fault();
+                    decisions.push(FsPairDecision {
+                        on_destination: false,
+                        operation: crate::FsOperation::Rename,
+                        decision: fault.clone(),
+                    });
+                    return Err(DeniedFsPair {
+                        decision: fault,
+                        decisions,
+                    });
                 }
             };
             let move_dst = match remote::normalize_fs_path(&destination.reported()) {
@@ -853,7 +888,16 @@ impl PolicyEngine {
                         P0202,
                         "invalid remote rename destination path: {reason}; denying"
                     );
-                    return Err(Decision::internal_fault());
+                    let fault = Decision::internal_fault();
+                    decisions.push(FsPairDecision {
+                        on_destination: true,
+                        operation: crate::FsOperation::Rename,
+                        decision: fault.clone(),
+                    });
+                    return Err(DeniedFsPair {
+                        decision: fault,
+                        decisions,
+                    });
                 }
             };
             let move_envelope = dbox_proto::RequestEnvelope {
@@ -864,29 +908,65 @@ impl PolicyEngine {
                 ..Default::default()
             };
 
-            let admit_leg = |request: &Request<'_>,
-                             envelope: Option<dbox_proto::RequestEnvelope>,
-                             linked_source_move_id: Option<String>| {
-                let action_req = ActionRequest::Request(request);
-                let (decision, request_id) =
-                    remote.decide_with_envelope(request, envelope, linked_source_move_id);
-                let concluded =
-                    self.conclude(&action_req.identity(), action_req.resource(), decision);
-                match concluded {
-                    Decision::Allow { .. } => request_id.ok_or_else(Decision::internal_fault),
-                    denied => Err(denied),
-                }
-            };
+            let mut admit_leg =
+                |on_destination: bool,
+                 path: &crate::ApprovedPath,
+                 operation: crate::FsOperation,
+                 envelope: Option<dbox_proto::RequestEnvelope>,
+                 linked_source_move_id: Option<String>| {
+                    let request = Request::Fs { path, operation };
+                    let action_req = ActionRequest::Request(&request);
+                    let (decision, request_id) =
+                        remote.decide_with_envelope(&request, envelope, linked_source_move_id);
+                    let concluded =
+                        self.conclude(&action_req.identity(), action_req.resource(), decision);
+                    match concluded {
+                        Decision::Allow { .. } => match request_id {
+                            Some(id) => {
+                                decisions.push(FsPairDecision {
+                                    on_destination,
+                                    operation,
+                                    decision: concluded,
+                                });
+                                Ok(id)
+                            }
+                            None => {
+                                let fault = Decision::internal_fault();
+                                decisions.push(FsPairDecision {
+                                    on_destination,
+                                    operation,
+                                    decision: fault.clone(),
+                                });
+                                Err(fault)
+                            }
+                        },
+                        denied => {
+                            decisions.push(FsPairDecision {
+                                on_destination,
+                                operation,
+                                decision: denied.clone(),
+                            });
+                            Err(denied)
+                        }
+                    }
+                };
 
             // Leg 1: source fs:move
-            let source_move_id = admit_leg(
-                &Request::Fs {
-                    path: source,
-                    operation: crate::FsOperation::Rename,
-                },
+            let source_move_id = match admit_leg(
+                false,
+                source,
+                crate::FsOperation::Rename,
                 Some(move_envelope.clone()),
                 None,
-            )?;
+            ) {
+                Ok(id) => id,
+                Err(decision) => {
+                    return Err(DeniedFsPair {
+                        decision,
+                        decisions,
+                    });
+                }
+            };
 
             // Leg 2: source fs:read (read_content) with source_meta
             let source_read_envelope = source_meta.map(|meta| dbox_proto::RequestEnvelope {
@@ -894,36 +974,34 @@ impl PolicyEngine {
                 ..Default::default()
             });
             let source_read_id = match admit_leg(
-                &Request::Fs {
-                    path: source,
-                    operation: crate::FsOperation::ReadContent,
-                },
+                false,
+                source,
+                crate::FsOperation::ReadContent,
                 source_read_envelope,
                 None,
             ) {
                 Ok(id) => id,
                 Err(decision) => {
                     remote.discard_in_flight(&source_move_id);
-                    return Err(decision);
+                    return Err(DeniedFsPair {
+                        decision,
+                        decisions,
+                    });
                 }
             };
 
             // Leg 3: optional destination fs:delete (remove_file / remove_dir)
             let removal = destination_removal(destination.as_path());
             let removal_id = match removal {
-                Some(removal_op) => match admit_leg(
-                    &Request::Fs {
-                        path: destination,
-                        operation: removal_op,
-                    },
-                    None,
-                    None,
-                ) {
+                Some(removal_op) => match admit_leg(true, destination, removal_op, None, None) {
                     Ok(id) => Some(id),
                     Err(decision) => {
                         remote.discard_in_flight(&source_move_id);
                         remote.discard_in_flight(&source_read_id);
-                        return Err(decision);
+                        return Err(DeniedFsPair {
+                            decision,
+                            decisions,
+                        });
                     }
                 },
                 None => None,
@@ -931,10 +1009,9 @@ impl PolicyEngine {
 
             // Leg 4: destination fs:move carrying the same move_envelope and linked to Leg 1
             let destination_id = match admit_leg(
-                &Request::Fs {
-                    path: destination,
-                    operation: crate::FsOperation::Rename,
-                },
+                true,
+                destination,
+                crate::FsOperation::Rename,
                 Some(move_envelope),
                 Some(source_move_id.as_str().to_string()),
             ) {
@@ -945,7 +1022,10 @@ impl PolicyEngine {
                     if let Some(ref removal_id) = removal_id {
                         remote.discard_in_flight(removal_id);
                     }
-                    return Err(decision);
+                    return Err(DeniedFsPair {
+                        decision,
+                        decisions,
+                    });
                 }
             };
 
@@ -954,67 +1034,90 @@ impl PolicyEngine {
                 source_read_id,
                 removal_id,
                 destination_id,
+                decisions,
             });
         }
 
-        let source_move_id = self.admit(
-            governed,
-            principal,
-            &Request::Fs {
-                path: source,
-                operation: pair_operation,
-            },
-        )?;
-        let source_read_id = match self.admit(
-            governed,
-            principal,
-            &Request::Fs {
-                path: source,
-                operation: crate::FsOperation::ReadContent,
-            },
-        ) {
+        let mut admit_local_leg =
+            |on_destination: bool, path: &crate::ApprovedPath, operation: crate::FsOperation| {
+                let (decision, request_id) =
+                    self.decide(governed, principal, &Request::Fs { path, operation });
+                match decision {
+                    Decision::Allow { .. } => match request_id {
+                        Some(id) => {
+                            decisions.push(FsPairDecision {
+                                on_destination,
+                                operation,
+                                decision,
+                            });
+                            Ok(id)
+                        }
+                        None => {
+                            let fault = Decision::internal_fault();
+                            decisions.push(FsPairDecision {
+                                on_destination,
+                                operation,
+                                decision: fault.clone(),
+                            });
+                            Err(fault)
+                        }
+                    },
+                    denied => {
+                        decisions.push(FsPairDecision {
+                            on_destination,
+                            operation,
+                            decision: denied.clone(),
+                        });
+                        Err(denied)
+                    }
+                }
+            };
+
+        let source_move_id = match admit_local_leg(false, source, pair_operation) {
             Ok(id) => id,
             Err(decision) => {
-                self.discard_in_flight(&source_move_id);
-                return Err(decision);
+                return Err(DeniedFsPair {
+                    decision,
+                    decisions,
+                });
+            }
+        };
+        let source_read_id = match admit_local_leg(false, source, crate::FsOperation::ReadContent) {
+            Ok(id) => id,
+            Err(decision) => {
+                self.discard_in_flight_request(&source_move_id);
+                return Err(DeniedFsPair {
+                    decision,
+                    decisions,
+                });
             }
         };
         let removal_id = match destination_removal(destination.as_path())
-            .map(|removal| {
-                self.admit(
-                    governed,
-                    principal,
-                    &Request::Fs {
-                        path: destination,
-                        operation: removal,
-                    },
-                )
-            })
+            .map(|removal| admit_local_leg(true, destination, removal))
             .transpose()
         {
             Ok(id) => id,
             Err(decision) => {
-                self.discard_in_flight(&source_move_id);
-                self.discard_in_flight(&source_read_id);
-                return Err(decision);
+                self.discard_in_flight_request(&source_move_id);
+                self.discard_in_flight_request(&source_read_id);
+                return Err(DeniedFsPair {
+                    decision,
+                    decisions,
+                });
             }
         };
-        let destination_id = match self.admit(
-            governed,
-            principal,
-            &Request::Fs {
-                path: destination,
-                operation: pair_operation,
-            },
-        ) {
+        let destination_id = match admit_local_leg(true, destination, pair_operation) {
             Ok(id) => id,
             Err(decision) => {
-                self.discard_in_flight(&source_move_id);
-                self.discard_in_flight(&source_read_id);
+                self.discard_in_flight_request(&source_move_id);
+                self.discard_in_flight_request(&source_read_id);
                 if let Some(ref removal_id) = removal_id {
-                    self.discard_in_flight(removal_id);
+                    self.discard_in_flight_request(removal_id);
                 }
-                return Err(decision);
+                return Err(DeniedFsPair {
+                    decision,
+                    decisions,
+                });
             }
         };
         Ok(AdmittedFsPair {
@@ -1022,6 +1125,7 @@ impl PolicyEngine {
             source_read_id,
             removal_id,
             destination_id,
+            decisions,
         })
     }
 

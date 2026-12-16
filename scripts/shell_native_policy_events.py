@@ -251,6 +251,19 @@ def load_expectations(path=EXPECTATIONS):
     return expected
 
 
+def loader_caps_spec(available_caps=None):
+    """Build the setpriv capability string compatible with both named and numeric util-linux builds."""
+    if available_caps is None:
+        available_caps = set(
+            subprocess.check_output(["setpriv", "--list-caps"], text=True).split()
+        )
+    else:
+        available_caps = set(available_caps)
+    bpf = "bpf" if "bpf" in available_caps else "cap_39"
+    perfmon = "perfmon" if "perfmon" in available_caps else "cap_38"
+    return f"-all,+{bpf},+{perfmon}"
+
+
 def snapshot(workspace):
     return {str(p.relative_to(workspace)): "directory" if p.is_dir() else p.read_bytes().hex()
             for p in sorted(workspace.rglob("*"))}
@@ -300,9 +313,10 @@ def exercise(case, adapter, binaries, output):
     (root / "policy.dw").write_text(policy)
     (folder / "box.toml").write_text(config)
     (folder / "policy.dw").write_text(policy)
+    caps = loader_caps_spec()
     launch = ["sudo", "-n", "setpriv", f"--reuid={os.getuid()}", f"--regid={os.getgid()}", "--clear-groups",
-              "--bounding-set=-all,+bpf,+perfmon", "--inh-caps=-all,+bpf,+perfmon",
-              "--ambient-caps=-all,+bpf,+perfmon", "--no-new-privs", "env", "-u", "BOX_NATIVE_TEST_FAULT",
+              f"--bounding-set={caps}", f"--inh-caps={caps}",
+              f"--ambient-caps={caps}", "--no-new-privs", "env", "-u", "BOX_NATIVE_TEST_FAULT",
               f"HOME={root}", "BOX_TELEMETRY=off", str(box), "run", "--config", str(root / "box.toml")]
     code = execute(launch, folder / "workload")
     stdout = (folder / "workload.stdout").read_text()

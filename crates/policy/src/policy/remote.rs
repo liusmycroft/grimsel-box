@@ -337,7 +337,6 @@ impl RemoteAuthority {
         self.client.flush_indeterminate(SHUTDOWN_FLUSH_TIMEOUT);
     }
 
-    #[cfg(any(test, feature = "script-adapter", feature = "shell-adapter"))]
     pub(super) fn next_request_id(&self, prefix: &str) -> String {
         self.client.next_request_id(prefix)
     }
@@ -402,11 +401,11 @@ impl RemoteAuthority {
         let envelope = match override_envelope {
             Some(explicit) => {
                 if let Some(ref mut entry) = in_flight {
-                    if explicit.file_meta.is_some() {
-                        entry.file_meta = explicit.file_meta;
-                    }
                     if explicit.move_id.is_some() {
+                        entry.file_meta = explicit.file_meta;
                         entry.move_envelope = Some(explicit.clone());
+                    } else if explicit.file_meta.is_some() {
+                        entry.file_meta = explicit.file_meta;
                     }
                 }
                 Some(explicit)
@@ -425,7 +424,6 @@ impl RemoteAuthority {
     }
 
     /// Discards an unused in-flight entry (for example when a later rename leg is denied).
-    #[cfg(any(test, feature = "script-adapter", feature = "shell-adapter"))]
     pub(super) fn discard_in_flight(&self, request_id: &RequestId) {
         let mut table = self
             .in_flight
@@ -1918,6 +1916,162 @@ pub(crate) mod tests {
         assert_eq!(records[2]["event"]["action"]["id"], "fs:move");
         assert_eq!(records[2]["envelope"]["move_id"].as_str(), Some(move_id));
         assert_eq!(records[2]["envelope"]["file_meta"]["inode"], src_meta.inode);
+    }
+
+    #[test]
+    fn remote_overwriting_rename_records_migrated_source_inode_and_cleans_in_flight_on_leg5_denial()
+    {
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-native", "team-dev");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("src.txt");
+        let dst_path = dir.path().join("dst.txt");
+        std::fs::write(&src_path, "moved-secret").expect("write src");
+        std::fs::write(&dst_path, "stale-dst").expect("write dst");
+        let src_meta = probe_file_meta(&src_path, false)
+            .expect("src meta")
+            .file_meta;
+        let old_dst_meta = probe_file_meta(&dst_path, false)
+            .expect("dst meta")
+            .file_meta;
+        assert_ne!(src_meta.inode, old_dst_meta.inode);
+
+        let src_approved = ApprovedPath::under_home(src_path.clone(), Some(dir.path()));
+        let dst_approved = ApprovedPath::under_home(dst_path.clone(), Some(dir.path()));
+        let governed = GovernedBox::assigned("box-native");
+        let principal = Principal::agent();
+
+        let admitted = engine
+            .admit_fs_pair(
+                &governed,
+                &principal,
+                &src_approved,
+                &dst_approved,
+                FsOperation::Rename,
+                |_| Some(FsOperation::RemoveFile),
+            )
+            .expect("rename pair admitted");
+        assert_eq!(admitted.decisions.len(), 4);
+        assert!(admitted.decisions.iter().all(|leg| leg.decision.is_allow()));
+
+        // Leg 5: native overwriting rename also authorizes WriteContent on destination.
+        let (write_decision, write_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &dst_approved,
+                operation: FsOperation::WriteContent,
+            },
+        );
+        assert!(write_decision.is_allow());
+        let write_id = write_id.expect("write leg id");
+
+        // Perform the actual OS rename before recording outcomes.
+        std::fs::rename(&src_path, &dst_path).expect("perform rename");
+
+        engine
+            .record(
+                &governed,
+                &principal,
+                &admitted.source_read_id,
+                &Outcome::Fs {
+                    path: Path::new("~/src.txt"),
+                    operation: FsOperation::ReadContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record read");
+        engine
+            .record(
+                &governed,
+                &principal,
+                admitted.removal_id.as_ref().expect("removal id"),
+                &Outcome::Fs {
+                    path: Path::new("~/dst.txt"),
+                    operation: FsOperation::RemoveFile,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record delete");
+        engine
+            .record(
+                &governed,
+                &principal,
+                &admitted.destination_id,
+                &Outcome::Fs {
+                    path: Path::new("~/dst.txt"),
+                    operation: FsOperation::Rename,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record dest move");
+        engine
+            .record(
+                &governed,
+                &principal,
+                &write_id,
+                &Outcome::Fs {
+                    path: Path::new("~/dst.txt"),
+                    operation: FsOperation::WriteContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record dest write");
+        assert_eq!(engine.in_flight_len_for_test(), 0);
+
+        // Verify discarding an admitted pair (as when Leg 5 is denied) releases all slots.
+        let next_src = dir.path().join("next_src.txt");
+        std::fs::write(&next_src, "second").expect("write second src");
+        let next_src_approved = ApprovedPath::under_home(next_src, Some(dir.path()));
+        let cancelled = engine
+            .admit_fs_pair(
+                &governed,
+                &principal,
+                &next_src_approved,
+                &dst_approved,
+                FsOperation::Rename,
+                |_| Some(FsOperation::RemoveFile),
+            )
+            .expect("second pair admitted");
+        engine.discard_in_flight_request(&cancelled.source_move_id);
+        engine.discard_in_flight_request(&cancelled.source_read_id);
+        if let Some(ref removal_id) = cancelled.removal_id {
+            engine.discard_in_flight_request(removal_id);
+        }
+        engine.discard_in_flight_request(&cancelled.destination_id);
+        assert_eq!(engine.in_flight_len_for_test(), 0);
+        engine.shutdown_remote();
+
+        let seen = grimsel.requests();
+        let records: Vec<_> = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /v1/record"))
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[1]["event"]["action"]["id"], "fs:delete");
+        assert_eq!(
+            records[1]["envelope"]["file_meta"]["inode"],
+            old_dst_meta.inode
+        );
+        assert_eq!(records[1]["envelope"]["nlink_after_delete"], 0);
+        assert_eq!(records[2]["event"]["action"]["id"], "fs:move");
+        assert_eq!(records[2]["envelope"]["file_meta"]["inode"], src_meta.inode);
+        assert_eq!(records[2]["envelope"]["file_meta"]["dev"], src_meta.dev);
+        assert_eq!(records[2]["envelope"]["move_src"], "~/src.txt");
+        assert_eq!(records[2]["envelope"]["move_dst"], "~/dst.txt");
+        assert!(
+            records[2]["envelope"]["move_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
+        // Leg 5 WriteContent re-probes destination after rename, capturing the migrated source inode.
+        assert_eq!(records[3]["event"]["action"]["id"], "fs:write");
+        assert_eq!(records[3]["envelope"]["file_meta"]["inode"], src_meta.inode);
+        assert_eq!(records[3]["envelope"]["file_meta"]["dev"], src_meta.dev);
     }
 
     #[test]

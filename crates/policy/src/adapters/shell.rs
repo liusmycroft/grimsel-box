@@ -435,7 +435,7 @@ impl EffectInterceptor for ShellPolicyInterceptor {
                         pair_operation,
                         |_| removal,
                     )
-                    .map_err(|decision| denied(&decision))?;
+                    .map_err(|refusal| denied(&refusal.decision))?;
                 return Ok(self.permit(Admitted::FilesystemPair {
                     request_id: admitted.destination_id,
                     source_move_id: admitted.source_move_id,

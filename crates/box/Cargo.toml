@@ -197,6 +197,9 @@ ingress = { package = "strands-box-ingress", path = "../ingress" }
 [dev-dependencies]
 cedar-policy = "=4.14.0"
 containment = { package = "strands-box-containment", path = "../containment", features = ["test-support"] }
+dbox-proto = { path = "../../../grimsel/crates/dbox-proto" }
+dogwood-language = "=1.2.0"
+dogwood-local-engine = "=1.2.0"
 tokio = { version = "1", features = ["test-util"] }
 
 [lints.rust]

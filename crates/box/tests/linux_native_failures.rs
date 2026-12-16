@@ -207,6 +207,7 @@ impl Run {
         assert_eq!(std::fs::read_to_string(&self.file).unwrap(), "original\n");
     }
 }
+#[allow(clippy::print_stderr)]
 impl Drop for Run {
     fn drop(&mut self) {
         let _ = self.child.kill();

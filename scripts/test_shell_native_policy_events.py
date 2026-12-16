@@ -190,5 +190,19 @@ class BuildArtifactSelection(unittest.TestCase):
             suite.select_binaries(self.artifacts)
 
 
+class SetprivCapabilityDetection(unittest.TestCase):
+    def test_uses_named_capabilities_when_supported(self):
+        self.assertEqual(
+            suite.loader_caps_spec(["chown", "bpf", "perfmon"]),
+            "-all,+bpf,+perfmon",
+        )
+
+    def test_falls_back_to_numeric_capabilities_when_unnamed(self):
+        self.assertEqual(
+            suite.loader_caps_spec(["chown", "cap_38", "cap_39"]),
+            "-all,+cap_39,+cap_38",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

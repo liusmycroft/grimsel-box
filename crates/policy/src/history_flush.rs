@@ -26,11 +26,22 @@ pub struct HistoryFlushSnapshot {
     pub max_micros: u64,
 }
 
+/// RAII lease ensuring `history_flusher_active` clears once both the handle and worker thread exit.
+struct FlusherLease {
+    engine: Arc<PolicyEngine>,
+}
+
+impl Drop for FlusherLease {
+    fn drop(&mut self) {
+        self.engine.release_history_flusher();
+    }
+}
+
 /// Owns one flush worker and keeps the policy engine alive until shutdown completes.
 #[must_use = "keep the guard alive while events can arrive"]
 pub struct HistoryFlusher {
     worker: Worker,
-    engine: Arc<PolicyEngine>,
+    lease: Option<Arc<FlusherLease>>,
     closed: bool,
 }
 
@@ -39,7 +50,8 @@ impl HistoryFlusher {
         engine: Arc<PolicyEngine>,
         interval: Duration,
     ) -> Result<Self, PolicyError> {
-        let weak = Arc::downgrade(&engine);
+        let lease = Arc::new(FlusherLease { engine });
+        let weak = Arc::downgrade(&lease.engine);
         let flush: Arc<Flush> = Arc::new(move |final_flush| {
             let engine = weak
                 .upgrade()
@@ -51,9 +63,11 @@ impl HistoryFlusher {
             }
             .map_err(|error| error.to_string())
         });
+        let worker = Worker::start(interval, flush, Some(Arc::clone(&lease)))
+            .map_err(PolicyError::Evaluation)?;
         Ok(Self {
-            worker: Worker::start(interval, flush).map_err(PolicyError::Evaluation)?,
-            engine,
+            worker,
+            lease: Some(lease),
             closed: false,
         })
     }
@@ -77,11 +91,12 @@ impl HistoryFlusher {
         if self.closed {
             return Ok(self.snapshot());
         }
-        let joined = self.worker.finish(final_flush);
+        let _joined = self.worker.finish(final_flush);
         self.closed = true;
-        if joined {
-            self.engine.release_history_flusher();
-        }
+        // Release this handle's lease clone. If the worker joined, this drops the final clone and
+        // immediately clears `history_flusher_active`. If `stop()` timed out while the worker was
+        // still executing, the worker's clone retains ownership until the thread exits and drops it.
+        self.lease.take();
         let state = self.snapshot();
         match &state.last_error {
             Some(error) => Err(PolicyError::Evaluation(format!(
@@ -111,7 +126,11 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(interval: Duration, flush: Arc<Flush>) -> Result<Self, String> {
+    fn start(
+        interval: Duration,
+        flush: Arc<Flush>,
+        lease: Option<Arc<FlusherLease>>,
+    ) -> Result<Self, String> {
         if interval.is_zero() {
             return Err("history flush interval must be positive".to_string());
         }
@@ -122,6 +141,7 @@ impl Worker {
         let join = thread::Builder::new()
             .name("box-history-flush".to_string())
             .spawn(move || {
+                let _lease = lease;
                 while let Err(mpsc::RecvTimeoutError::Timeout) = receive.recv_timeout(interval) {
                     if !perform(&worker_flush, &worker_stats, false) {
                         break;
@@ -229,7 +249,7 @@ mod tests {
             sent.send(()).expect("receiver remains alive");
             Ok(())
         });
-        let mut worker = Worker::start(Duration::from_millis(10), flush).expect("starts");
+        let mut worker = Worker::start(Duration::from_millis(10), flush, None).expect("starts");
         received
             .recv_timeout(Duration::from_secs(2))
             .expect("timer runs while idle");
@@ -250,6 +270,7 @@ mod tests {
                 worker_calls.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }),
+            None,
         )
         .expect("starts");
         let started = Instant::now();
@@ -278,6 +299,7 @@ mod tests {
                     Ok(())
                 }
             }),
+            None,
         )
         .expect("starts");
         assert_eq!(
@@ -308,6 +330,7 @@ mod tests {
                 sent.send(()).expect("receiver remains alive");
                 panic!("injected flush panic");
             }),
+            None,
         )
         .expect("starts");
         received
@@ -377,7 +400,7 @@ mod tests {
 
     #[test]
     fn a_zero_timer_interval_is_rejected() {
-        assert!(Worker::start(Duration::ZERO, Arc::new(|_| Ok(()))).is_err());
+        assert!(Worker::start(Duration::ZERO, Arc::new(|_| Ok(())), None).is_err());
     }
 
     #[test]
@@ -395,6 +418,7 @@ mod tests {
                     .recv_timeout(Duration::from_secs(10));
                 Ok(())
             }),
+            None,
         )
         .expect("starts");
         began
@@ -416,5 +440,100 @@ mod tests {
             "{state:?}"
         );
         let _ = release.send(());
+    }
+
+    #[test]
+    fn stop_timeout_releases_flusher_ownership_once_stalled_worker_exits() {
+        use crate::{GovernedBox, Policy, Principal, Request};
+        use dogwood_local_engine::fault_injection::{FaultInjector, FaultPoint};
+        use std::path::PathBuf;
+
+        struct ReleaseFaultOnDrop(Arc<FaultInjector>);
+        impl Drop for ReleaseFaultOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        let directory = tempfile::tempdir().expect("temporary history directory");
+        let faults = Arc::new(FaultInjector::new());
+        let _release = ReleaseFaultOnDrop(Arc::clone(&faults));
+        let engine = Arc::new(
+            PolicyEngine::open_with_faults(
+                vec![Policy {
+                    origin: PathBuf::from("allow.dw"),
+                    text: "permit(principal, action, resource);".to_string(),
+                }],
+                &directory.path().join("history.redb"),
+                Arc::clone(&faults),
+            )
+            .expect("faulted engine opens"),
+        );
+
+        // Hold the PolicyEngine's durable authority lock by pausing a real decide() at commit.
+        faults.arm(FaultPoint::AppendBeforeCommit);
+        let holder_engine = Arc::clone(&engine);
+        let holder = thread::spawn(move || {
+            let (decision, _) = holder_engine.decide(
+                &GovernedBox::assigned("flusher-lease-test"),
+                &Principal::agent(),
+                &Request::Connect {
+                    host: "example.com",
+                    ip: None,
+                    port: 443,
+                },
+            );
+            assert!(decision.is_allow());
+        });
+        assert!(
+            faults.wait_until_reached(Duration::from_secs(5)),
+            "holder thread must acquire the authority lock and pause at commit"
+        );
+
+        // Start the history flusher; its 10ms tick will enter flush_history_for_timer() and block
+        // on the held authority lock.
+        let flusher = engine
+            .start_history_flusher(Duration::from_millis(10))
+            .expect("initial flusher starts");
+        thread::sleep(Duration::from_millis(60));
+
+        let error = flusher
+            .stop()
+            .expect_err("stop must time out after 1s while flush waits on the held engine lock");
+        assert!(
+            error
+                .to_string()
+                .contains("did not stop within the shutdown bound"),
+            "{error}"
+        );
+
+        // While the stalled background worker is still blocked on the engine, ownership stays held.
+        let busy = engine
+            .start_history_flusher(Duration::from_secs(60))
+            .err()
+            .expect("stalled worker must still hold ownership");
+        assert!(
+            busy.to_string()
+                .contains("a history flush worker already owns this engine"),
+            "{busy}"
+        );
+
+        // Unlock the engine; the holder finishes and the old flusher exits, dropping FlusherLease.
+        faults.release();
+        holder.join().expect("holder thread exits cleanly");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let replacement = loop {
+            match engine.start_history_flusher(Duration::from_secs(60)) {
+                Ok(worker) => break worker,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Err(error) => {
+                    panic!("ownership was not released after stalled worker exited: {error}")
+                }
+            }
+        };
+        replacement
+            .shutdown()
+            .expect("replacement flusher shuts down cleanly");
     }
 }

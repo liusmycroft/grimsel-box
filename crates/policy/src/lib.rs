@@ -69,8 +69,8 @@ pub use outcome::{Delivery, FsResult, McpReply, Outcome, PendingToolResponse};
 pub use path::{ApprovedPath, PathRefusal, PathResolver, reported_under};
 pub use pdp_client::{ClientError, PdpClient, PdpClientConfig, RecordError};
 pub use policy::{
-    ENGINE_ID, EffectivePolicy, Policy, PolicyEngine, RemoteGrimselConfig, SELF_DEFENDED_FILES,
-    SchemaStage,
+    AdmittedFsPair, DeniedFsPair, ENGINE_ID, EffectivePolicy, FsPairDecision, Policy, PolicyEngine,
+    RemoteGrimselConfig, SELF_DEFENDED_FILES, SchemaStage,
 };
 pub use request::{FsAccess, FsOperation, Principal, Request, RequestId};
 pub use schema::GovernedBox;

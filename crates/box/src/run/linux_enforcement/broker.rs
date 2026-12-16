@@ -885,72 +885,189 @@ pub(super) fn entry_request(
             resolver, engine, root, listener, request, governed, recorder,
         );
     }
-    let mut checks = match number {
-        libc::SYS_openat => {
-            let mut checks = vec![(&source.path, FsOperation::WriteContent)];
-            if request.data.args[2] as i32 & libc::O_ACCMODE != libc::O_WRONLY {
-                checks.push((&source.path, FsOperation::ReadContent));
-            }
-            checks
-        }
-        libc::SYS_mkdirat => vec![(&source.path, FsOperation::CreateDir)],
-        libc::SYS_symlinkat => vec![(&source.path, FsOperation::Symlink)],
-        libc::SYS_unlinkat => vec![(
-            &source.path,
-            if rmdir {
-                FsOperation::RemoveDir
-            } else {
-                FsOperation::RemoveFile
-            },
-        )],
-        _ if rename => {
-            let destination = destination.as_ref().ok_or("rename destination absent")?;
-            let mut checks = vec![
-                (&source.path, FsOperation::Rename),
-                (&source.path, FsOperation::ReadContent),
-            ];
-            if destination.exists {
-                checks.push((&destination.path, FsOperation::RemoveFile));
-            }
-            checks.push((&destination.path, FsOperation::Rename));
-            if destination.exists {
-                checks.push((&destination.path, FsOperation::WriteContent));
-            }
-            checks
-        }
-        _ => return Err("unrecognized entry syscall".into()),
-    };
     let principal = Principal::agent();
     let mut decisions = Vec::new();
     let mut permitted: Vec<(&ApprovedPath, FsOperation, policy::RequestId)> = Vec::new();
-    for (path, operation) in checks.drain(..) {
+    if rename {
+        let destination = destination.as_ref().ok_or("rename destination absent")?;
         super::fault::at("request")?;
         notify::valid(listener, request.id)?;
-        let (decision, request_id) =
-            engine.decide(governed, &principal, &Request::Fs { path, operation });
-        audit.pending.push((operation, decision.clone()));
-        if matches!(
-            decision,
-            policy::Decision::Deny {
-                reason: policy::DenyReason::InternalFault,
-                ..
-            }
+        let record_pair_leg =
+            |audit: &mut Audit<'_>, decisions: &mut Vec<Value>, leg: policy::FsPairDecision| {
+                let path = if leg.on_destination {
+                    &destination.path
+                } else {
+                    &source.path
+                };
+                audit.pending.push((leg.operation, leg.decision.clone()));
+                decisions.push(json!({
+                    "path": path.as_path(),
+                    "operation": format!("{:?}", leg.operation),
+                    "allow": leg.decision.is_allow(),
+                    "decision": format!("{:?}", leg.decision),
+                }));
+            };
+        let admitted = match engine.admit_fs_pair(
+            governed,
+            &principal,
+            &source.path,
+            &destination.path,
+            FsOperation::Rename,
+            |_| destination.exists.then_some(FsOperation::RemoveFile),
         ) {
-            notify::reply(listener, request.id, libc::EACCES)?;
-            return Err("native policy history failed".into());
+            Ok(admitted) => admitted,
+            Err(refusal) => {
+                for leg in refusal.decisions {
+                    record_pair_leg(&mut audit, &mut decisions, leg);
+                }
+                if matches!(
+                    refusal.decision,
+                    policy::Decision::Deny {
+                        reason: policy::DenyReason::InternalFault,
+                        ..
+                    }
+                ) {
+                    notify::reply(listener, request.id, libc::EACCES)?;
+                    return Err("native policy history failed".into());
+                }
+                audit.refused("a required policy check denied the operation");
+                // No filesystem effect ran. Earlier checks remain request-only.
+                notify::reply(listener, request.id, libc::EACCES)?;
+                return Ok(json!({"decisions": decisions, "outcome": "denied"}));
+            }
+        };
+        for leg in admitted.decisions {
+            record_pair_leg(&mut audit, &mut decisions, leg);
         }
-        decisions.push(
-            json!({"path":path.as_path(), "operation":format!("{operation:?}"),
-            "allow":decision.is_allow(), "decision":format!("{decision:?}")}),
-        );
-        if !decision.is_allow() {
-            audit.refused("a required policy check denied the operation");
-            // No filesystem effect ran. Earlier checks remain request-only.
-            notify::reply(listener, request.id, libc::EACCES)?;
-            return Ok(json!({"decisions":decisions, "outcome":"denied"}));
+        permitted.push((&source.path, FsOperation::Rename, admitted.source_move_id));
+        permitted.push((
+            &source.path,
+            FsOperation::ReadContent,
+            admitted.source_read_id,
+        ));
+        if let Some(removal_id) = admitted.removal_id {
+            permitted.push((&destination.path, FsOperation::RemoveFile, removal_id));
         }
-        let request_id = request_id.ok_or("allowed native request has no history identifier")?;
-        permitted.push((path, operation, request_id));
+        permitted.push((
+            &destination.path,
+            FsOperation::Rename,
+            admitted.destination_id,
+        ));
+        if destination.exists {
+            if let Err(error) =
+                super::fault::at("request").and_then(|()| notify::valid(listener, request.id))
+            {
+                for (_, _, request_id) in &permitted {
+                    engine.discard_in_flight_request(request_id);
+                }
+                return Err(error.into());
+            }
+            let operation = FsOperation::WriteContent;
+            let (decision, request_id) = engine.decide(
+                governed,
+                &principal,
+                &Request::Fs {
+                    path: &destination.path,
+                    operation,
+                },
+            );
+            audit.pending.push((operation, decision.clone()));
+            if matches!(
+                decision,
+                policy::Decision::Deny {
+                    reason: policy::DenyReason::InternalFault,
+                    ..
+                }
+            ) {
+                for (_, _, request_id) in &permitted {
+                    engine.discard_in_flight_request(request_id);
+                }
+                notify::reply(listener, request.id, libc::EACCES)?;
+                return Err("native policy history failed".into());
+            }
+            decisions.push(json!({
+                "path": destination.path.as_path(),
+                "operation": format!("{operation:?}"),
+                "allow": decision.is_allow(),
+                "decision": format!("{decision:?}"),
+            }));
+            if !decision.is_allow() {
+                for (_, _, request_id) in &permitted {
+                    engine.discard_in_flight_request(request_id);
+                }
+                audit.refused("a required policy check denied the operation");
+                // No filesystem effect ran. Earlier checks remain request-only.
+                notify::reply(listener, request.id, libc::EACCES)?;
+                return Ok(json!({"decisions": decisions, "outcome": "denied"}));
+            }
+            let request_id = match request_id {
+                Some(request_id) => request_id,
+                None => {
+                    for (_, _, request_id) in &permitted {
+                        engine.discard_in_flight_request(request_id);
+                    }
+                    return Err("allowed native request has no history identifier".into());
+                }
+            };
+            permitted.push((&destination.path, operation, request_id));
+        }
+    } else {
+        let mut checks = match number {
+            libc::SYS_openat => {
+                let mut checks = vec![(&source.path, FsOperation::WriteContent)];
+                if request.data.args[2] as i32 & libc::O_ACCMODE != libc::O_WRONLY {
+                    checks.push((&source.path, FsOperation::ReadContent));
+                }
+                checks
+            }
+            libc::SYS_mkdirat => vec![(&source.path, FsOperation::CreateDir)],
+            libc::SYS_symlinkat => vec![(&source.path, FsOperation::Symlink)],
+            libc::SYS_unlinkat => vec![(
+                &source.path,
+                if rmdir {
+                    FsOperation::RemoveDir
+                } else {
+                    FsOperation::RemoveFile
+                },
+            )],
+            _ => return Err("unrecognized entry syscall".into()),
+        };
+        for (path, operation) in checks.drain(..) {
+            super::fault::at("request")?;
+            notify::valid(listener, request.id)?;
+            let (decision, request_id) =
+                engine.decide(governed, &principal, &Request::Fs { path, operation });
+            audit.pending.push((operation, decision.clone()));
+            if matches!(
+                decision,
+                policy::Decision::Deny {
+                    reason: policy::DenyReason::InternalFault,
+                    ..
+                }
+            ) {
+                for (_, _, request_id) in &permitted {
+                    engine.discard_in_flight_request(request_id);
+                }
+                notify::reply(listener, request.id, libc::EACCES)?;
+                return Err("native policy history failed".into());
+            }
+            decisions.push(
+                json!({"path":path.as_path(), "operation":format!("{operation:?}"),
+                "allow":decision.is_allow(), "decision":format!("{decision:?}")}),
+            );
+            if !decision.is_allow() {
+                for (_, _, request_id) in &permitted {
+                    engine.discard_in_flight_request(request_id);
+                }
+                audit.refused("a required policy check denied the operation");
+                // No filesystem effect ran. Earlier checks remain request-only.
+                notify::reply(listener, request.id, libc::EACCES)?;
+                return Ok(json!({"decisions":decisions, "outcome":"denied"}));
+            }
+            let request_id =
+                request_id.ok_or("allowed native request has no history identifier")?;
+            permitted.push((path, operation, request_id));
+        }
     }
     super::fault::at("entry-checked")?;
     let verified = source
