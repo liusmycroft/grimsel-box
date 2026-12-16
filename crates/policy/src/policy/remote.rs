@@ -1,0 +1,2648 @@
+//! Remote `grimsel` (`dbox-server`) policy authority backend.
+//!
+//! [`RemoteAuthority`] maps `strands-box-policy` requests and outcomes onto `dbox-proto`
+//! Dogwood events, forwards decisions and outcomes over [`PdpClient`], preserves fail-closed
+//! semantics on every network or protocol error, propagates IFC / delegation sideband metadata
+//! (including four-leg rename `move_id` correlation, post-write new-file inode capture, and
+//! `nlink_after_delete`), and maintains a periodic background heartbeat thread.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use dbox_proto::{
+    ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_NET_CONNECT, ACTION_SHELL_EXEC,
+    ACTION_SHELL_SPAWN, ACTION_WEBSOCKET_CONNECT, DecideResponse, DecisionKind,
+    FS_RESPONSE_RESULT_TYPE, FileObjectMeta, HeartbeatRequest, KIND_ERROR, KIND_REQUEST,
+    KIND_RESPONSE, NodeIdentity, RequestEnvelope, Value, build_event, clamp_len, entity_value,
+    normalize_lexical_path,
+};
+
+use super::SchemaStage;
+use crate::outcome::Delivery;
+use crate::pdp_client::{PdpClient, PdpClientConfig, RecordError, redact_secret_tokens};
+use crate::request::{ActionRequest, FsOperation, Principal, Request, RequestId, RequestLease};
+use crate::schema::{ActionIdentity, GovernedBox, attr, fs_action_id, fs_operation_entity};
+use crate::{
+    Decision, DenyReason, FsResult, McpReply, Outcome, PendingToolResponse, Policy,
+    PolicyAttribution, PolicyError, PolicyStagingError, RuleId,
+};
+
+const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_IN_FLIGHT_REQUESTS: usize = 4096;
+const HEARTBEAT_MODE: &str = "grimsel-box";
+
+/// Configuration for opening a [`PolicyEngine`](crate::PolicyEngine) backed by a remote
+/// `grimsel` (`dbox-server`) PDP.
+#[derive(Clone)]
+pub struct RemoteGrimselConfig {
+    /// Base HTTP(S) URL of the remote `grimsel` server (without query or fragment).
+    pub url: String,
+    /// Agent principal identifier (`Box::Agent`).
+    pub agent_id: String,
+    /// Policy group / resource identifier (`Box::Resource`).
+    pub group_id: String,
+    /// Optional scoped bearer token for PDP authentication (`Authorization: Bearer ...`).
+    pub auth_token: Option<String>,
+    /// Optional default chained-HMAC delegation token attached to decisions and records.
+    pub delegation_token: Option<String>,
+    /// Optional default task identifier attached to decisions and records.
+    pub task_id: Option<String>,
+    /// Optional orchestrator conversation identifier reported on heartbeats.
+    pub conversation_id: Option<String>,
+    /// Optional workload identifier reported on heartbeats (for example `"claude-code"`).
+    pub workload: Option<String>,
+    /// Interval between background liveness heartbeats (default: 15 seconds, must be > 0).
+    pub heartbeat_interval: Duration,
+    /// Per-request HTTP timeout for PDP calls (default: 5 seconds).
+    pub timeout: Duration,
+    /// Whether outcome recording failures surface as errors to callers and during flushes.
+    pub strict_record: bool,
+}
+
+impl std::fmt::Debug for RemoteGrimselConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteGrimselConfig")
+            .field("url", &self.url)
+            .field("agent_id", &self.agent_id)
+            .field("group_id", &self.group_id)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "delegation_token",
+                &self.delegation_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("task_id", &self.task_id)
+            .field("conversation_id", &self.conversation_id)
+            .field("workload", &self.workload)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("timeout", &self.timeout)
+            .field("strict_record", &self.strict_record)
+            .finish()
+    }
+}
+
+impl RemoteGrimselConfig {
+    /// Creates a [`RemoteGrimselConfig`] with default 15-second heartbeats and 5-second timeout.
+    pub fn new(
+        url: impl Into<String>,
+        agent_id: impl Into<String>,
+        group_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            agent_id: agent_id.into(),
+            group_id: group_id.into(),
+            auth_token: None,
+            delegation_token: None,
+            task_id: None,
+            conversation_id: None,
+            workload: None,
+            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+            timeout: DEFAULT_REQUEST_TIMEOUT,
+            strict_record: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct InFlightRequest {
+    host_path: Option<PathBuf>,
+    reported_path: Option<String>,
+    file_meta: Option<FileObjectMeta>,
+    pre_nlink: Option<u64>,
+    is_dir: bool,
+    move_envelope: Option<RequestEnvelope>,
+    linked_source_move_id: Option<String>,
+}
+
+#[derive(Default)]
+struct InFlightTable {
+    entries: BTreeMap<String, InFlightRequest>,
+    reserved: usize,
+}
+
+impl InFlightTable {
+    fn try_reserve(&mut self) -> bool {
+        if self.entries.len().saturating_add(self.reserved) >= MAX_IN_FLIGHT_REQUESTS {
+            return false;
+        }
+        self.reserved += 1;
+        true
+    }
+
+    fn release_reservation(&mut self) {
+        self.reserved = self.reserved.saturating_sub(1);
+    }
+
+    fn commit(&mut self, request_id: String, entry: InFlightRequest) {
+        self.reserved = self.reserved.saturating_sub(1);
+        self.entries.insert(request_id, entry);
+    }
+
+    fn get(&self, request_id: &str) -> Option<&InFlightRequest> {
+        self.entries.get(request_id)
+    }
+
+    fn take(&mut self, request_id: &str) -> Option<InFlightRequest> {
+        self.entries.remove(request_id)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+struct RemoteInFlightLease {
+    table: Arc<Mutex<InFlightTable>>,
+    request_id: String,
+}
+
+impl RequestLease for RemoteInFlightLease {}
+
+impl Drop for RemoteInFlightLease {
+    fn drop(&mut self) {
+        let mut guard = self
+            .table
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = guard.take(&self.request_id);
+    }
+}
+
+struct InFlightReservation<'a> {
+    table: &'a Arc<Mutex<InFlightTable>>,
+    active: bool,
+}
+
+impl<'a> InFlightReservation<'a> {
+    fn acquire(table: &'a Arc<Mutex<InFlightTable>>) -> Option<Self> {
+        let mut guard = table.lock().ok()?;
+        if guard.try_reserve() {
+            Some(Self {
+                table,
+                active: true,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn commit(
+        mut self,
+        request_id: String,
+        entry: InFlightRequest,
+    ) -> Result<Arc<dyn RequestLease>, &'static str> {
+        self.active = false;
+        let mut guard = self
+            .table
+            .lock()
+            .map_err(|_| "in-flight request lock poisoned")?;
+        guard.commit(request_id.clone(), entry);
+        drop(guard);
+        Ok(Arc::new(RemoteInFlightLease {
+            table: Arc::clone(self.table),
+            request_id,
+        }))
+    }
+}
+
+impl Drop for InFlightReservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut guard = self
+                .table
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.release_reservation();
+        }
+    }
+}
+
+/// Remote policy authority delegating decisions, history recording, IFC, and heartbeats to
+/// `grimsel`.
+pub(super) struct RemoteAuthority {
+    client: PdpClient,
+    identity: NodeIdentity,
+    request_scope: Arc<()>,
+    in_flight: Arc<Mutex<InFlightTable>>,
+    log_only: bool,
+    last_generation: Arc<AtomicU64>,
+    heartbeat_stop: Arc<(Mutex<bool>, Condvar)>,
+    heartbeat_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl RemoteAuthority {
+    pub(super) fn open(config: RemoteGrimselConfig) -> Result<Self, PolicyError> {
+        if config.heartbeat_interval.is_zero() {
+            return Err(PolicyError::Evaluation(
+                "remote grimsel heartbeat_interval must be positive".to_string(),
+            ));
+        }
+        if config.timeout.is_zero() {
+            return Err(PolicyError::Evaluation(
+                "remote grimsel timeout must be positive".to_string(),
+            ));
+        }
+        let identity = NodeIdentity::new(config.agent_id, config.group_id);
+        identity.validate().map_err(|reason| {
+            PolicyError::Evaluation(format!("invalid grimsel identity: {reason}"))
+        })?;
+
+        let auth_token_for_redact = config.auth_token.clone();
+        let deleg_token_for_redact = config.delegation_token.clone();
+        let client = PdpClient::new(PdpClientConfig {
+            base_url: config.url,
+            timeout: config.timeout,
+            strict_record: config.strict_record,
+            auth_token: config.auth_token,
+        })
+        .map_err(|err| {
+            PolicyError::Evaluation(redact_secret_tokens(
+                &err.to_string(),
+                &[
+                    auth_token_for_redact.as_deref(),
+                    deleg_token_for_redact.as_deref(),
+                ],
+            ))
+        })?;
+
+        client.set_delegation_token(config.delegation_token);
+        client.set_task_id(config.task_id);
+
+        let last_generation = Arc::new(AtomicU64::new(0));
+        let heartbeat_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let heartbeat_thread = spawn_heartbeat_thread(
+            client.clone(),
+            identity.clone(),
+            config.conversation_id,
+            config.workload,
+            config.heartbeat_interval,
+            Arc::clone(&last_generation),
+            Arc::clone(&heartbeat_stop),
+        );
+
+        Ok(Self {
+            client,
+            identity,
+            request_scope: Arc::new(()),
+            in_flight: Arc::new(Mutex::new(InFlightTable::default())),
+            log_only: false,
+            last_generation,
+            heartbeat_stop,
+            heartbeat_thread: Mutex::new(heartbeat_thread),
+        })
+    }
+
+    pub(super) fn set_log_only(&mut self) {
+        self.log_only = true;
+    }
+
+    #[cfg(any(feature = "egress-adapter", feature = "shell-adapter"))]
+    pub(super) fn strict_record(&self) -> bool {
+        self.client.strict_record()
+    }
+
+    #[cfg(test)]
+    pub(super) fn in_flight_len(&self) -> usize {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub(super) fn shutdown(&self) {
+        let (lock, cvar) = &*self.heartbeat_stop;
+        {
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cvar.notify_all();
+        }
+        let handle = self
+            .heartbeat_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        self.client.flush_indeterminate(SHUTDOWN_FLUSH_TIMEOUT);
+    }
+
+    #[cfg(any(test, feature = "script-adapter", feature = "shell-adapter"))]
+    pub(super) fn next_request_id(&self, prefix: &str) -> String {
+        self.client.next_request_id(prefix)
+    }
+
+    pub(super) fn decide(
+        &self,
+        _governed: &GovernedBox,
+        _principal: &Principal,
+        request: ActionRequest<'_>,
+    ) -> (Decision, Option<RequestId>) {
+        match request {
+            ActionRequest::Request(request) => self.decide_with_envelope(request, None, None),
+            ActionRequest::Grammar(_) => {
+                diagnostics::diag!(
+                    P0202,
+                    "remote grimsel mode does not support local tool grammar actions; denying"
+                );
+                (Decision::no_match(), None)
+            }
+        }
+    }
+
+    /// Evaluates one [`Request`] with an optional explicit [`RequestEnvelope`] and optional
+    /// linked source-move request ID (used by four-leg rename correlation).
+    pub(super) fn decide_with_envelope(
+        &self,
+        request: &Request<'_>,
+        override_envelope: Option<RequestEnvelope>,
+        linked_source_move_id: Option<String>,
+    ) -> (Decision, Option<RequestId>) {
+        // Only filesystem requests carry host-path, inode, nlink, or rename-correlation metadata
+        // across `decide` -> `record`; non-filesystem requests (such as DNS `Connect`, `Http`,
+        // `McpCall`, `ShellExec`, `ShellSpawn`) must never consume `InFlightTable` capacity.
+        let reservation = if matches!(request, Request::Fs { .. }) {
+            match InFlightReservation::acquire(&self.in_flight) {
+                Some(reservation) => Some(reservation),
+                None => {
+                    diagnostics::diag!(
+                        P0202,
+                        "remote grimsel in-flight request table at capacity ({MAX_IN_FLIGHT_REQUESTS}); failing closed"
+                    );
+                    return (Decision::internal_fault(), None);
+                }
+            }
+        } else {
+            None
+        };
+
+        let remote_request_id = self.client.next_request_id(&self.identity.agent_id);
+        let (event, mut in_flight, derived_envelope) =
+            match self.build_request_event(request, &remote_request_id) {
+                Ok(built) => built,
+                Err(reason) => {
+                    diagnostics::diag!(P0202, "invalid remote request path: {reason}; denying");
+                    return (Decision::internal_fault(), None);
+                }
+            };
+        if let Some(ref mut entry) = in_flight {
+            entry.linked_source_move_id = linked_source_move_id;
+        }
+
+        let envelope = match override_envelope {
+            Some(explicit) => {
+                if let Some(ref mut entry) = in_flight {
+                    if explicit.file_meta.is_some() {
+                        entry.file_meta = explicit.file_meta;
+                    }
+                    if explicit.move_id.is_some() {
+                        entry.move_envelope = Some(explicit.clone());
+                    }
+                }
+                Some(explicit)
+            }
+            None => derived_envelope,
+        };
+
+        match self.client.decide_with_envelope_sync(&event, envelope) {
+            Ok(resp) => self.map_decide_response(resp, remote_request_id, in_flight, reservation),
+            Err(err) => {
+                let err_msg = self.client.redact(&err.to_string());
+                diagnostics::diag!(P0202, "remote grimsel decision failed: {err_msg}; denying");
+                (Decision::internal_fault(), None)
+            }
+        }
+    }
+
+    /// Discards an unused in-flight entry (for example when a later rename leg is denied).
+    #[cfg(any(test, feature = "script-adapter", feature = "shell-adapter"))]
+    pub(super) fn discard_in_flight(&self, request_id: &RequestId) {
+        let mut table = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = table.take(request_id.as_str());
+    }
+
+    pub(super) fn record(
+        &self,
+        _governed: &GovernedBox,
+        _principal: &Principal,
+        request_id: &RequestId,
+        outcome: &Outcome<'_>,
+    ) -> Result<(), PolicyError> {
+        if !request_id.belongs_to(&self.request_scope) {
+            return Err(PolicyError::Evaluation(
+                "request identifier belongs to a different opened policy history".to_string(),
+            ));
+        }
+
+        // Only filesystem outcomes read or mutate `InFlightTable`. Preserve metadata on
+        // intermediate `DescriptorIssued` reports while `request_id` stays alive so a subsequent
+        // terminal `Completed` call can re-probe `(dev, inode)`; once the last `RequestId` clone
+        // drops, `RemoteInFlightLease::drop` automatically releases the slot.
+        let in_flight = match outcome {
+            Outcome::Fs { result, .. } => {
+                let preserve_in_flight = matches!(result, FsResult::DescriptorIssued);
+                let mut table = self.in_flight.lock().map_err(|_| {
+                    PolicyError::Evaluation("in-flight request lock poisoned".to_string())
+                })?;
+                if preserve_in_flight {
+                    table.get(request_id.as_str()).cloned()
+                } else {
+                    let entry = table.take(request_id.as_str());
+                    if let Some(ref e) = entry
+                        && let Some(ref leg1_id) = e.linked_source_move_id
+                    {
+                        let _ = table.take(leg1_id);
+                    }
+                    entry
+                }
+            }
+            _ => None,
+        };
+
+        let (event, envelope, is_indeterminate) =
+            self.build_outcome_event(request_id.as_str(), outcome, in_flight.as_ref())?;
+
+        if is_indeterminate {
+            self.client
+                .enqueue_indeterminate_with_envelope(event, envelope);
+            return Ok(());
+        }
+
+        match self.client.record_with_envelope_detailed(&event, envelope) {
+            Ok(_) => Ok(()),
+            Err(RecordError::Buffered(err)) => Err(PolicyError::OutcomeKept(
+                self.client.redact(&err.to_string()),
+            )),
+            Err(RecordError::QueueOverflow(err)) => Err(PolicyError::Evaluation(format!(
+                "remote audit queue overflow; outcome dropped: {}",
+                self.client.redact(&err.to_string())
+            ))),
+            Err(RecordError::Permanent(err)) => Err(PolicyError::Evaluation(format!(
+                "remote outcome permanently rejected: {}",
+                self.client.redact(&err.to_string())
+            ))),
+        }
+    }
+
+    pub(super) fn reload(&self, _sources: &[Policy]) -> Result<(), PolicyStagingError> {
+        diagnostics::diag!(
+            note,
+            "remote grimsel policy is managed by grimsel; local reload is a read-only no-op"
+        );
+        Ok(())
+    }
+
+    pub(super) fn stage_mcp_schema(
+        &self,
+        _server: &str,
+        _fragment: String,
+    ) -> Result<SchemaStage, PolicyStagingError> {
+        Ok(SchemaStage::Accepted {
+            authority_ready: true,
+        })
+    }
+
+    pub(super) fn finish_mcp_discovery(&self) -> Result<Vec<String>, PolicyStagingError> {
+        Ok(Vec::new())
+    }
+
+    pub(super) fn refine_tool_call(
+        &self,
+        _governed: &GovernedBox,
+        _principal: &Principal,
+        _request: &Request<'_>,
+        _identity: &ActionIdentity,
+    ) -> (Decision, Option<PendingToolResponse>) {
+        (
+            Decision::Allow {
+                rule: RuleId::default_deny(),
+                attribution: Vec::new(),
+                resource: String::new(),
+                would_deny: None,
+            },
+            None,
+        )
+    }
+
+    pub(super) fn record_tool_response(
+        &self,
+        _response: PendingToolResponse,
+        _reply: McpReply,
+        _structured: Option<&serde_json::Value>,
+    ) -> Result<(), PolicyError> {
+        Ok(())
+    }
+
+    pub(super) fn record_response(
+        &self,
+        _identity: &ActionIdentity,
+        _input: &serde_json::Value,
+        _request_id: &RequestId,
+        _status: i32,
+    ) -> Result<(), PolicyError> {
+        Ok(())
+    }
+
+    fn map_decide_response(
+        &self,
+        resp: DecideResponse,
+        remote_request_id: String,
+        in_flight: Option<InFlightRequest>,
+        reservation: Option<InFlightReservation<'_>>,
+    ) -> (Decision, Option<RequestId>) {
+        if resp.generation > 0 {
+            self.last_generation
+                .store(resp.generation, Ordering::Relaxed);
+        }
+
+        let attribution: Vec<PolicyAttribution> = resp
+            .determining_policies
+            .iter()
+            .map(|info| PolicyAttribution {
+                token: format!("{}@{}", info.id, info.revision),
+                rule: RuleId::from_engine(info.id.clone()),
+                annotation_id: Some(info.id.clone()),
+                description: None,
+            })
+            .collect();
+
+        let rule = attribution
+            .first()
+            .map(|entry| entry.rule.clone())
+            .unwrap_or_else(RuleId::default_deny);
+
+        let issue_request_id = |remote_request_id: String,
+                                in_flight: Option<InFlightRequest>,
+                                reservation: Option<InFlightReservation<'_>>|
+         -> Result<RequestId, &'static str> {
+            match (reservation, in_flight) {
+                (Some(reservation), Some(entry)) => {
+                    let lease = reservation.commit(remote_request_id.clone(), entry)?;
+                    Ok(RequestId::from_remote_with_lease(
+                        &self.request_scope,
+                        remote_request_id,
+                        lease,
+                    ))
+                }
+                _ => Ok(RequestId::from_remote(
+                    &self.request_scope,
+                    remote_request_id,
+                )),
+            }
+        };
+
+        match resp.decision {
+            DecisionKind::Allow => {
+                if !resp.errors.is_empty() {
+                    let joined = self.client.redact(&resp.errors.join("; "));
+                    diagnostics::diag!(
+                        P0201,
+                        "remote grimsel returned allow with evaluation errors: {joined}; denying"
+                    );
+                    return (
+                        Decision::Deny {
+                            reason: DenyReason::InternalFault,
+                            rule: RuleId::default_deny(),
+                            attribution,
+                            resource: String::new(),
+                        },
+                        None,
+                    );
+                }
+                let request_id = match issue_request_id(remote_request_id, in_flight, reservation) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        diagnostics::diag!(
+                            P0202,
+                            "remote grimsel in-flight commit failed: {err}; denying"
+                        );
+                        return (Decision::internal_fault(), None);
+                    }
+                };
+                (
+                    Decision::Allow {
+                        rule,
+                        attribution,
+                        resource: String::new(),
+                        would_deny: None,
+                    },
+                    Some(request_id),
+                )
+            }
+            DecisionKind::Deny => {
+                // HTTP 200 business denials (such as IFC, delegation, quarantine, or egress budget
+                // enforcement) populate `determining_policies` alongside explanatory `errors`.
+                // Treat only error-bearing denials with no determining policy as `InternalFault`.
+                if attribution.is_empty() && !resp.errors.is_empty() {
+                    let joined = self.client.redact(&resp.errors.join("; "));
+                    diagnostics::diag!(
+                        P0201,
+                        "remote grimsel evaluation failed: {joined}; denying"
+                    );
+                    return (
+                        Decision::Deny {
+                            reason: DenyReason::InternalFault,
+                            rule: RuleId::default_deny(),
+                            attribution,
+                            resource: String::new(),
+                        },
+                        None,
+                    );
+                }
+                let reason = if attribution.is_empty() {
+                    DenyReason::NoMatch
+                } else {
+                    DenyReason::Forbidden
+                };
+                let decision = Decision::Deny {
+                    reason,
+                    rule,
+                    attribution,
+                    resource: String::new(),
+                };
+                if self.log_only {
+                    let request_id =
+                        match issue_request_id(remote_request_id, in_flight, reservation) {
+                            Ok(id) => id,
+                            Err(err) => {
+                                diagnostics::diag!(
+                                    P0202,
+                                    "remote grimsel in-flight commit failed: {err}; denying"
+                                );
+                                return (Decision::internal_fault(), None);
+                            }
+                        };
+                    (decision.unenforced_when(true, true), Some(request_id))
+                } else {
+                    (decision, None)
+                }
+            }
+        }
+    }
+
+    fn build_request_event(
+        &self,
+        request: &Request<'_>,
+        request_id: &str,
+    ) -> Result<
+        (
+            dbox_proto::Event,
+            Option<InFlightRequest>,
+            Option<RequestEnvelope>,
+        ),
+        String,
+    > {
+        let mut in_flight = None;
+        let mut envelope = None;
+
+        let (action, inputs) = match request {
+            Request::Fs { path, operation } => {
+                let normalized = normalize_fs_path(&path.reported())?;
+                let follow = should_follow_symlinks(*operation);
+                let probed = probe_file_meta(path.as_path(), follow);
+                let file_meta = probed.map(|meta| meta.file_meta);
+                let pre_nlink =
+                    matches!(operation, FsOperation::RemoveFile | FsOperation::RemoveDir)
+                        .then(|| probed.map(|meta| meta.nlink))
+                        .flatten();
+
+                in_flight = Some(InFlightRequest {
+                    host_path: Some(path.as_path().to_path_buf()),
+                    reported_path: Some(normalized.clone()),
+                    file_meta,
+                    pre_nlink,
+                    is_dir: matches!(operation, FsOperation::RemoveDir)
+                        || probed.is_some_and(|meta| meta.is_dir),
+                    move_envelope: None,
+                    linked_source_move_id: None,
+                });
+                if let Some(meta) = file_meta {
+                    envelope = Some(RequestEnvelope {
+                        file_meta: Some(meta),
+                        ..Default::default()
+                    });
+                }
+
+                (
+                    fs_action_id(*operation),
+                    vec![
+                        (attr::PATH, Value::String(normalized)),
+                        (attr::OPERATION, fs_operation_value(*operation)),
+                    ],
+                )
+            }
+            Request::Connect { host, ip, port } => {
+                let mut fields = vec![
+                    (attr::HOST, Value::String((*host).to_string())),
+                    (attr::PORT, Value::Int(i64::from(*port))),
+                ];
+                if let Some(ip) = ip {
+                    fields.extend(address_fields(*ip));
+                }
+                (ACTION_NET_CONNECT, fields)
+            }
+            Request::Http {
+                host,
+                port,
+                method,
+                path,
+                body_bytes,
+                intercepted,
+                websocket,
+            } => {
+                let action = if *websocket {
+                    ACTION_WEBSOCKET_CONNECT
+                } else {
+                    ACTION_HTTP_REQUEST
+                };
+                let fields = http_fields(
+                    host,
+                    *port,
+                    method,
+                    path,
+                    (!websocket).then(|| clamp_len(*body_bytes)),
+                    *intercepted,
+                );
+                (action, fields)
+            }
+            Request::McpCall {
+                server,
+                method,
+                tool,
+                prompt,
+                uri,
+                ..
+            } => {
+                let mut fields = vec![
+                    (attr::SERVER, Value::String((*server).to_string())),
+                    (attr::METHOD, Value::String((*method).to_string())),
+                ];
+                for (name, value) in [(attr::TOOL, tool), (attr::PROMPT, prompt), (attr::URI, uri)]
+                {
+                    if let Some(value) = value {
+                        fields.push((name, Value::String((*value).to_string())));
+                    }
+                }
+                (ACTION_MCP_CALL, fields)
+            }
+            Request::ShellExec {
+                command,
+                program,
+                args,
+                cwd,
+            } => {
+                let mut fields = vec![
+                    (attr::COMMAND, Value::String((*command).to_string())),
+                    (attr::PROGRAM, Value::String((*program).to_string())),
+                    (attr::CWD, Value::String((*cwd).to_string())),
+                ];
+                fields.extend(argument_fields(args));
+                (ACTION_SHELL_EXEC, fields)
+            }
+            Request::ShellSpawn {
+                command,
+                program,
+                program_path,
+                credential_reads,
+                args,
+                cwd,
+            } => {
+                let mut fields = vec![
+                    (attr::COMMAND, Value::String((*command).to_string())),
+                    (attr::PROGRAM, Value::String((*program).to_string())),
+                    (
+                        attr::PROGRAM_PATH,
+                        Value::String((*program_path).to_string()),
+                    ),
+                    (attr::CWD, Value::String((*cwd).to_string())),
+                ];
+                if !credential_reads.is_empty() {
+                    fields.push((
+                        attr::CREDENTIAL_READS,
+                        Value::Array(
+                            credential_reads
+                                .iter()
+                                .cloned()
+                                .map(Value::String)
+                                .collect(),
+                        ),
+                    ));
+                }
+                fields.extend(argument_fields(args));
+                (ACTION_SHELL_SPAWN, fields)
+            }
+        };
+
+        let event = build_event(
+            &self.identity,
+            action,
+            KIND_REQUEST,
+            request_id,
+            &inputs,
+            None,
+        );
+        Ok((event, in_flight, envelope))
+    }
+
+    fn build_outcome_event(
+        &self,
+        request_id: &str,
+        outcome: &Outcome<'_>,
+        in_flight: Option<&InFlightRequest>,
+    ) -> Result<(dbox_proto::Event, Option<RequestEnvelope>, bool), PolicyError> {
+        let built = match outcome {
+            Outcome::Fs {
+                path,
+                operation,
+                result,
+            } => {
+                let reported = match in_flight.and_then(|entry| entry.reported_path.clone()) {
+                    Some(path) => path,
+                    None => normalize_fs_path(&path.to_string_lossy()).map_err(|reason| {
+                        PolicyError::Evaluation(format!("invalid remote outcome path: {reason}"))
+                    })?,
+                };
+                let inputs = vec![
+                    (attr::PATH, Value::String(reported)),
+                    (attr::OPERATION, fs_operation_value(*operation)),
+                ];
+                let (kind, outputs) = match result.response_result() {
+                    Some(res_id) => (
+                        KIND_RESPONSE,
+                        Some(vec![(
+                            attr::RESULT,
+                            entity_value(FS_RESPONSE_RESULT_TYPE, res_id),
+                        )]),
+                    ),
+                    None => (KIND_ERROR, None),
+                };
+
+                let mut envelope = in_flight
+                    .and_then(|entry| entry.move_envelope.clone())
+                    .unwrap_or_default();
+                if envelope.file_meta.is_none() {
+                    envelope.file_meta = in_flight.and_then(|entry| entry.file_meta);
+                }
+
+                // Re-probe host path after write/create/chmod/symlink (or rename when source meta
+                // was absent) so newly created files get their real (dev, inode) migrated in IFC.
+                if result.response_result().is_some()
+                    && let Some(host_path) = in_flight.and_then(|entry| entry.host_path.as_deref())
+                {
+                    let should_reprobe = match operation {
+                        FsOperation::WriteContent
+                        | FsOperation::CreateDir
+                        | FsOperation::SetPermissions
+                        | FsOperation::Symlink => true,
+                        FsOperation::Rename => envelope.file_meta.is_none(),
+                        _ => false,
+                    };
+                    if should_reprobe {
+                        let follow = should_follow_symlinks(*operation);
+                        let fresh_meta = probe_file_meta(host_path, follow)
+                            .or_else(|| {
+                                if follow {
+                                    probe_file_meta(host_path, false)
+                                } else {
+                                    None
+                                }
+                            })
+                            .map(|meta| meta.file_meta);
+                        if fresh_meta.is_some() {
+                            envelope.file_meta = fresh_meta;
+                        }
+                    }
+                }
+
+                if matches!(operation, FsOperation::RemoveFile | FsOperation::RemoveDir)
+                    && matches!(result, FsResult::Completed)
+                {
+                    // POSIX empty directories report `st_nlink == 2` (parent entry + `.`); once
+                    // `rmdir` completes the directory inode is gone, so report `0` rather than `1`.
+                    let is_dir = matches!(operation, FsOperation::RemoveDir)
+                        || in_flight.is_some_and(|entry| entry.is_dir);
+                    envelope.nlink_after_delete = if is_dir {
+                        Some(0)
+                    } else {
+                        in_flight
+                            .and_then(|entry| entry.pre_nlink)
+                            .map(|n| n.saturating_sub(1))
+                    };
+                }
+
+                let envelope = (!envelope.is_empty()).then_some(envelope);
+                let event = build_event(
+                    &self.identity,
+                    fs_action_id(*operation),
+                    kind,
+                    request_id,
+                    &inputs,
+                    outputs.as_deref(),
+                );
+                let is_indeterminate = matches!(result, FsResult::Indeterminate);
+                (event, envelope, is_indeterminate)
+            }
+            Outcome::Connect {
+                host,
+                port,
+                address,
+                connected,
+            } => {
+                let mut inputs = vec![
+                    (attr::HOST, Value::String((*host).to_string())),
+                    (attr::PORT, Value::Int(i64::from(*port))),
+                ];
+                inputs.extend(address_fields(address.ip()));
+                let outputs = [(attr::CONNECTED, Value::Bool(*connected))];
+                let event = build_event(
+                    &self.identity,
+                    ACTION_NET_CONNECT,
+                    KIND_RESPONSE,
+                    request_id,
+                    &inputs,
+                    Some(&outputs),
+                );
+                (event, None, false)
+            }
+            Outcome::Unresolved { host, port } => {
+                let inputs = vec![
+                    (attr::HOST, Value::String((*host).to_string())),
+                    (attr::PORT, Value::Int(i64::from(*port))),
+                ];
+                let outputs = [(attr::CONNECTED, Value::Bool(false))];
+                let event = build_event(
+                    &self.identity,
+                    ACTION_NET_CONNECT,
+                    KIND_RESPONSE,
+                    request_id,
+                    &inputs,
+                    Some(&outputs),
+                );
+                (event, None, false)
+            }
+            Outcome::Http {
+                host,
+                port,
+                method,
+                path,
+                delivery,
+                status,
+                intercepted,
+                websocket,
+            } => {
+                let action = if *websocket {
+                    ACTION_WEBSOCKET_CONNECT
+                } else {
+                    ACTION_HTTP_REQUEST
+                };
+                let kind = if matches!(delivery, Delivery::Failed) {
+                    KIND_ERROR
+                } else {
+                    KIND_RESPONSE
+                };
+                let inputs = http_fields(
+                    host,
+                    *port,
+                    method,
+                    path,
+                    (!websocket).then(|| clamp_len(delivery.accepted_bytes())),
+                    *intercepted,
+                );
+                let outputs = status.map(|code| vec![(attr::STATUS, Value::Int(i64::from(code)))]);
+                let event = build_event(
+                    &self.identity,
+                    action,
+                    kind,
+                    request_id,
+                    &inputs,
+                    outputs.as_deref(),
+                );
+                let is_indeterminate = matches!(delivery, Delivery::Indeterminate { .. });
+                (event, None, is_indeterminate)
+            }
+            Outcome::ShellRun {
+                command,
+                program,
+                args,
+                cwd,
+                status,
+            } => {
+                let mut inputs = vec![
+                    (attr::COMMAND, Value::String((*command).to_string())),
+                    (attr::PROGRAM, Value::String((*program).to_string())),
+                    (attr::CWD, Value::String((*cwd).to_string())),
+                ];
+                inputs.extend(argument_fields(args));
+                let outputs = [(attr::STATUS, Value::Int(i64::from(*status)))];
+                let event = build_event(
+                    &self.identity,
+                    ACTION_SHELL_EXEC,
+                    KIND_RESPONSE,
+                    request_id,
+                    &inputs,
+                    Some(&outputs),
+                );
+                (event, None, false)
+            }
+            Outcome::ShellSpawn {
+                command,
+                program,
+                program_path,
+                credential_reads,
+                args,
+                cwd,
+                status,
+            } => {
+                let mut inputs = vec![
+                    (attr::COMMAND, Value::String((*command).to_string())),
+                    (attr::PROGRAM, Value::String((*program).to_string())),
+                    (
+                        attr::PROGRAM_PATH,
+                        Value::String((*program_path).to_string()),
+                    ),
+                    (attr::CWD, Value::String((*cwd).to_string())),
+                ];
+                if !credential_reads.is_empty() {
+                    inputs.push((
+                        attr::CREDENTIAL_READS,
+                        Value::Array(
+                            credential_reads
+                                .iter()
+                                .cloned()
+                                .map(Value::String)
+                                .collect(),
+                        ),
+                    ));
+                }
+                inputs.extend(argument_fields(args));
+                let outputs = [(attr::STATUS, Value::Int(i64::from(*status)))];
+                let event = build_event(
+                    &self.identity,
+                    ACTION_SHELL_SPAWN,
+                    KIND_RESPONSE,
+                    request_id,
+                    &inputs,
+                    Some(&outputs),
+                );
+                (event, None, false)
+            }
+            Outcome::Mcp {
+                server,
+                method,
+                tool,
+                prompt,
+                uri,
+            } => {
+                let mut inputs = vec![
+                    (attr::SERVER, Value::String((*server).to_string())),
+                    (attr::METHOD, Value::String((*method).to_string())),
+                ];
+                for (name, value) in [(attr::TOOL, tool), (attr::PROMPT, prompt), (attr::URI, uri)]
+                {
+                    if let Some(value) = value {
+                        inputs.push((name, Value::String((*value).to_string())));
+                    }
+                }
+                let event = build_event(
+                    &self.identity,
+                    ACTION_MCP_CALL,
+                    KIND_RESPONSE,
+                    request_id,
+                    &inputs,
+                    None,
+                );
+                (event, None, false)
+            }
+        };
+        Ok(built)
+    }
+}
+
+impl Drop for RemoteAuthority {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+pub(super) fn normalize_fs_path(raw: &str) -> Result<String, String> {
+    normalize_lexical_path(raw)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ProbedFileMeta {
+    pub(super) file_meta: FileObjectMeta,
+    pub(super) nlink: u64,
+    pub(super) is_dir: bool,
+}
+
+pub(super) fn probe_file_meta(path: &Path, follow_symlinks: bool) -> Option<ProbedFileMeta> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = if follow_symlinks {
+            std::fs::metadata(path).ok()?
+        } else {
+            std::fs::symlink_metadata(path).ok()?
+        };
+        Some(ProbedFileMeta {
+            file_meta: FileObjectMeta::new(meta.dev(), meta.ino(), 0),
+            nlink: meta.nlink(),
+            is_dir: meta.is_dir(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, follow_symlinks);
+        None
+    }
+}
+
+fn should_follow_symlinks(operation: FsOperation) -> bool {
+    !matches!(
+        operation,
+        FsOperation::ReadLink
+            | FsOperation::RemoveFile
+            | FsOperation::RemoveDir
+            | FsOperation::Rename
+            | FsOperation::Symlink
+    )
+}
+
+fn fs_operation_value(operation: FsOperation) -> Value {
+    let (entity_type, verb) = fs_operation_entity(operation);
+    entity_value(entity_type, verb)
+}
+
+fn address_fields(ip: std::net::IpAddr) -> Vec<(&'static str, Value)> {
+    crate::address::attributes(ip)
+        .into_iter()
+        .map(|(name, spelling)| (name, Value::String(spelling)))
+        .collect()
+}
+
+fn argument_fields(args: &[String]) -> Vec<(&'static str, Value)> {
+    let mut fields = vec![(attr::ARG_COUNT, Value::Int(crate::request::arg_count(args)))];
+    for (name, value) in [(attr::ARG1, args.first()), (attr::ARG2, args.get(1))] {
+        if let Some(value) = value {
+            fields.push((name, Value::String(value.clone())));
+        }
+    }
+    fields
+}
+
+fn http_fields(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    body_bytes: Option<i64>,
+    intercepted: bool,
+) -> Vec<(&'static str, Value)> {
+    let mut fields = vec![
+        (attr::HOST, Value::String(host.to_string())),
+        (attr::PORT, Value::Int(i64::from(port))),
+        (attr::METHOD, Value::String(method.to_string())),
+        (attr::PATH, Value::String(path.to_string())),
+    ];
+    if let Some(bytes) = body_bytes {
+        fields.push((attr::BODY_BYTES, Value::Int(bytes)));
+    }
+    fields.push((attr::INTERCEPTED, Value::Bool(intercepted)));
+    fields
+}
+
+fn detect_hostname() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: `gethostname` writes at most `buf.len()` bytes into `buf`.
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+        if rc == 0 {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let host = String::from_utf8_lossy(&buf[..len]).trim().to_string();
+            if !host.is_empty() {
+                return Some(host);
+            }
+        }
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn spawn_heartbeat_thread(
+    client: PdpClient,
+    identity: NodeIdentity,
+    conversation_id: Option<String>,
+    workload: Option<String>,
+    interval: Duration,
+    last_generation: Arc<AtomicU64>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+) -> Option<JoinHandle<()>> {
+    let host = detect_hostname();
+    let pid = Some(std::process::id());
+    match thread::Builder::new()
+        .name("grimsel-box-heartbeat".to_string())
+        .spawn(move || {
+            let send_once = || {
+                let gen_val = last_generation.load(Ordering::Relaxed);
+                let req = HeartbeatRequest {
+                    agent_id: identity.agent_id.clone(),
+                    group_id: identity.group_id.clone(),
+                    mode: HEARTBEAT_MODE.to_string(),
+                    host: host.clone(),
+                    pid,
+                    conversation_id: conversation_id.clone(),
+                    workload: workload.clone(),
+                    policy_generation: (gen_val > 0).then_some(gen_val),
+                    labels: BTreeMap::new(),
+                };
+                if let Err(err) = client.send_heartbeat(&req) {
+                    let err_msg = client.redact(&err.to_string());
+                    diagnostics::diag!(warning, "remote grimsel heartbeat failed: {err_msg}");
+                }
+            };
+
+            send_once();
+
+            let (lock, cvar) = &*stop;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*stopped {
+                let (guard, _) = cvar
+                    .wait_timeout(stopped, interval)
+                    .unwrap_or_else(|e| e.into_inner());
+                stopped = guard;
+                if *stopped {
+                    break;
+                }
+                drop(stopped);
+                send_once();
+                stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            }
+        }) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            diagnostics::diag!(
+                warning,
+                "failed to spawn remote grimsel heartbeat thread: {err}"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::pdp_client::tests::{
+        ALLOW_BODY, RECORDED_BODY, read_http_request, write_http_response,
+    };
+    use crate::{ApprovedPath, PolicyEngine, SchemaStage};
+
+    #[derive(Debug)]
+    struct RecordedRequest {
+        request_line: String,
+        body: serde_json::Value,
+    }
+
+    pub(crate) struct MockGrimsel {
+        addr: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockGrimsel {
+        pub(crate) fn start(
+            handler: impl Fn(&str, &serde_json::Value) -> (&'static str, String) + Send + 'static,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock grimsel");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let addr = listener.local_addr().expect("mock addr");
+            let stop = Arc::new(AtomicBool::new(false));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop_bg = Arc::clone(&stop);
+            let requests_bg = Arc::clone(&requests);
+            let handle = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let (headers, body) = read_http_request(&mut stream);
+                            let line = headers.lines().next().unwrap_or_default().to_string();
+                            let json = serde_json::from_str::<serde_json::Value>(&body)
+                                .unwrap_or(serde_json::Value::Null);
+                            requests_bg
+                                .lock()
+                                .expect("requests lock")
+                                .push(RecordedRequest {
+                                    request_line: line.clone(),
+                                    body: json.clone(),
+                                });
+                            let (status, resp_body) = handler(&line, &json);
+                            write_http_response(&mut stream, status, &resp_body);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                requests,
+                handle: Some(handle),
+            }
+        }
+
+        /// Starts a persistent HTTP/1.1 keep-alive mock grimsel server that allows high-volume loops
+        /// (such as >4096 requests) to run rapidly over reused connections without port churn.
+        pub(crate) fn start_keep_alive() -> Self {
+            use std::io::{Read as _, Write as _};
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind keep-alive mock grimsel");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let addr = listener.local_addr().expect("mock addr");
+            let stop = Arc::new(AtomicBool::new(false));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop_bg = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                let mut workers: Vec<JoinHandle<()>> = Vec::new();
+                while !stop_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let stop_conn = Arc::clone(&stop_bg);
+                            workers.push(thread::spawn(move || {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                                let mut buf = Vec::with_capacity(4096);
+                                let mut tmp = [0u8; 4096];
+                                while !stop_conn.load(Ordering::Acquire) {
+                                    // Read until we have full HTTP headers.
+                                    let header_end = loop {
+                                        if let Some(pos) =
+                                            buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            break Some(pos + 4);
+                                        }
+                                        if stop_conn.load(Ordering::Acquire) {
+                                            break None;
+                                        }
+                                        match stream.read(&mut tmp) {
+                                            Ok(0) => break None,
+                                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                            Err(err)
+                                                if matches!(
+                                                    err.kind(),
+                                                    std::io::ErrorKind::WouldBlock
+                                                        | std::io::ErrorKind::TimedOut
+                                                ) =>
+                                            {
+                                                continue;
+                                            }
+                                            Err(_) => break None,
+                                        }
+                                    };
+                                    let Some(header_end) = header_end else {
+                                        break;
+                                    };
+                                    let headers =
+                                        String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                                    let content_len = headers
+                                        .lines()
+                                        .find_map(|line| {
+                                            let (k, v) = line.split_once(':')?;
+                                            if k.eq_ignore_ascii_case("content-length") {
+                                                v.trim().parse::<usize>().ok()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(0);
+                                    let total_len = header_end + content_len;
+                                    while buf.len() < total_len {
+                                        if stop_conn.load(Ordering::Acquire) {
+                                            return;
+                                        }
+                                        match stream.read(&mut tmp) {
+                                            Ok(0) => return,
+                                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                            Err(err)
+                                                if matches!(
+                                                    err.kind(),
+                                                    std::io::ErrorKind::WouldBlock
+                                                        | std::io::ErrorKind::TimedOut
+                                                ) =>
+                                            {
+                                                continue;
+                                            }
+                                            Err(_) => return,
+                                        }
+                                    }
+                                    buf.drain(..total_len);
+                                    let line = headers.lines().next().unwrap_or_default();
+                                    let (status, resp_body) =
+                                        default_mock_handler(line, &serde_json::Value::Null);
+                                    let resp = format!(
+                                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_body}",
+                                        resp_body.len()
+                                    );
+                                    if stream.write_all(resp.as_bytes()).is_err() {
+                                        break;
+                                    }
+                                }
+                            }));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+            Self {
+                addr,
+                stop,
+                requests,
+                handle: Some(handle),
+            }
+        }
+
+        pub(crate) fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        pub(crate) fn requests(&self) -> Vec<(String, serde_json::Value)> {
+            self.requests
+                .lock()
+                .expect("requests lock")
+                .iter()
+                .map(|r| (r.request_line.clone(), r.body.clone()))
+                .collect()
+        }
+    }
+
+    impl Drop for MockGrimsel {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    pub(crate) fn default_mock_handler(
+        line: &str,
+        _body: &serde_json::Value,
+    ) -> (&'static str, String) {
+        if line.starts_with("POST /v1/agents/heartbeat") {
+            (
+                "200 OK",
+                r#"{"ok":true,"server_ts_ns":100,"current_generation":3}"#.to_string(),
+            )
+        } else if line.starts_with("POST /v1/decide") {
+            ("200 OK", ALLOW_BODY.to_string())
+        } else if line.starts_with("POST /v1/record") {
+            ("200 OK", RECORDED_BODY.to_string())
+        } else {
+            ("404 Not Found", "{}".to_string())
+        }
+    }
+
+    #[test]
+    fn remote_engine_sends_heartbeat_decides_all_actions_and_shuts_down_cleanly() {
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-alpha", "team-sec");
+        cfg.delegation_token = Some("deleg-root".to_string());
+        cfg.task_id = Some("task-42".to_string());
+        cfg.conversation_id = Some("conv-99".to_string());
+        cfg.workload = Some("claude-code".to_string());
+        cfg.heartbeat_interval = Duration::from_millis(50);
+
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote engine");
+        assert!(engine.is_remote());
+        assert!(
+            engine
+                .set_periodic_history(10, Duration::from_secs(1))
+                .is_ok()
+        );
+        assert!(engine.flush_history().is_ok());
+        assert!(engine.reload(&[]).is_ok());
+        assert_eq!(
+            engine
+                .stage_mcp_schema("demo", String::new())
+                .expect("stage"),
+            SchemaStage::Accepted {
+                authority_ready: true
+            }
+        );
+        assert!(engine.finish_mcp_discovery().expect("finish").is_empty());
+
+        let governed = GovernedBox::assigned("box-1");
+        let principal = Principal::agent();
+
+        // Decide & record HTTP
+        let (decision, req_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Http {
+                host: "api.example.com",
+                port: 443,
+                method: "POST",
+                path: "/v1/items",
+                body_bytes: 128,
+                intercepted: true,
+                websocket: false,
+            },
+        );
+        assert!(decision.is_allow());
+        let req_id = req_id.expect("request id");
+        engine
+            .record(
+                &governed,
+                &principal,
+                &req_id,
+                &Outcome::Http {
+                    host: "api.example.com",
+                    port: 443,
+                    method: "POST",
+                    path: "/v1/items",
+                    delivery: Delivery::Completed { bytes: 128 },
+                    status: Some(200),
+                    intercepted: true,
+                    websocket: false,
+                },
+            )
+            .expect("record http");
+
+        // Decide Connect
+        let (decision, req_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Connect {
+                host: "api.example.com",
+                ip: Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+                port: 443,
+            },
+        );
+        assert!(decision.is_allow());
+        assert!(req_id.is_some());
+
+        // Decide ShellSpawn
+        let args = vec!["status".to_string()];
+        let (decision, req_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::ShellSpawn {
+                command: "git status",
+                program: "git",
+                program_path: "/usr/bin/git",
+                credential_reads: &[],
+                args: &args,
+                cwd: "/workspace",
+            },
+        );
+        assert!(decision.is_allow());
+        assert!(req_id.is_some());
+
+        // Refine tool call returns coarse allow without blocking
+        let (refine_decision, pending_tool) = engine.refine_tool_call(
+            &governed,
+            &principal,
+            "demo",
+            "echo",
+            &serde_json::json!({"msg": "hi"}),
+        );
+        assert!(refine_decision.is_allow());
+        assert!(pending_tool.is_none());
+
+        // Wait briefly so at least 2 heartbeats arrive, then shut down.
+        thread::sleep(Duration::from_millis(80));
+        engine.shutdown_remote();
+
+        let seen = grimsel.requests();
+        let heartbeats: Vec<_> = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /v1/agents/heartbeat"))
+            .collect();
+        assert!(
+            !heartbeats.is_empty(),
+            "expected at least one heartbeat to grimsel"
+        );
+        assert_eq!(heartbeats[0].1["agent_id"], "agent-alpha");
+        assert_eq!(heartbeats[0].1["group_id"], "team-sec");
+        assert_eq!(heartbeats[0].1["mode"], "grimsel-box");
+        assert_eq!(heartbeats[0].1["conversation_id"], "conv-99");
+        assert_eq!(heartbeats[0].1["workload"], "claude-code");
+
+        let decide_http = seen
+            .iter()
+            .find(|(line, body)| {
+                line.starts_with("POST /v1/decide")
+                    && body["event"]["action"]["id"] == "http:request"
+            })
+            .expect("http decide");
+        assert_eq!(decide_http.1["envelope"]["delegation"], "deleg-root");
+        assert_eq!(decide_http.1["envelope"]["task_id"], "task-42");
+        let parsed_ev =
+            dbox_proto::event_from_json(&decide_http.1["event"], 0).expect("valid event");
+        assert_eq!(parsed_ev.action(), "http:request");
+        assert_eq!(parsed_ev.kind(), "request");
+    }
+
+    #[test]
+    fn remote_engine_fails_closed_on_unreachable_grimsel_and_server_errors() {
+        // 1. Unreachable server
+        let mut cfg = RemoteGrimselConfig::new("http://127.0.0.1:9", "agent-a", "team-dev");
+        cfg.timeout = Duration::from_millis(200);
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let (decision, req_id) = engine.decide(
+            &GovernedBox::assigned("box-1"),
+            &Principal::agent(),
+            &Request::ShellExec {
+                command: "ls",
+                program: "ls",
+                args: &[],
+                cwd: "/tmp",
+            },
+        );
+        assert!(matches!(
+            decision,
+            Decision::Deny {
+                reason: DenyReason::InternalFault,
+                ..
+            }
+        ));
+        assert!(req_id.is_none());
+        engine.shutdown_remote();
+
+        // 2. Server returns HTTP 500
+        let grimsel = MockGrimsel::start(|line, _| {
+            if line.starts_with("POST /v1/agents/heartbeat") {
+                (
+                    "200 OK",
+                    r#"{"ok":true,"server_ts_ns":1,"current_generation":1}"#.to_string(),
+                )
+            } else {
+                ("500 Internal Server Error", "boom".to_string())
+            }
+        });
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-a", "team-dev");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let (decision, req_id) = engine.decide(
+            &GovernedBox::assigned("box-1"),
+            &Principal::agent(),
+            &Request::ShellExec {
+                command: "ls",
+                program: "ls",
+                args: &[],
+                cwd: "/tmp",
+            },
+        );
+        assert!(matches!(
+            decision,
+            Decision::Deny {
+                reason: DenyReason::InternalFault,
+                ..
+            }
+        ));
+        assert!(req_id.is_none());
+        engine.shutdown_remote();
+    }
+
+    #[test]
+    fn remote_engine_reprobes_newly_created_file_inode_on_write_record() {
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-a", "team-dev");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("fresh.txt");
+        let approved = ApprovedPath::under_home(target.clone(), Some(dir.path()));
+        let governed = GovernedBox::assigned("box-1");
+        let principal = Principal::agent();
+
+        // File does not exist at decide time -> envelope has no file_meta.
+        let (decision, req_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &approved,
+                operation: FsOperation::WriteContent,
+            },
+        );
+        assert!(decision.is_allow());
+        let req_id = req_id.expect("request id");
+
+        // File is created on disk before record -> record re-probes real (dev, inode).
+        std::fs::write(&target, "secret-data").expect("write target");
+        let expected_meta = probe_file_meta(&target, true)
+            .expect("probe target")
+            .file_meta;
+
+        engine
+            .record(
+                &governed,
+                &principal,
+                &req_id,
+                &Outcome::Fs {
+                    path: Path::new("~/fresh.txt"),
+                    operation: FsOperation::WriteContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record write");
+        engine.shutdown_remote();
+
+        let seen = grimsel.requests();
+        let decide = seen
+            .iter()
+            .find(|(line, _)| line.starts_with("POST /v1/decide"))
+            .expect("decide request");
+        assert!(decide.1.get("envelope").is_none() || decide.1["envelope"]["file_meta"].is_null());
+
+        let record = seen
+            .iter()
+            .find(|(line, _)| line.starts_with("POST /v1/record"))
+            .expect("record request");
+        assert_eq!(record.1["envelope"]["file_meta"]["dev"], expected_meta.dev);
+        assert_eq!(
+            record.1["envelope"]["file_meta"]["inode"],
+            expected_meta.inode
+        );
+        let parsed_ev = dbox_proto::event_from_json(&record.1["event"], 0).expect("valid event");
+        assert_eq!(
+            dbox_proto::extract_request_id(&parsed_ev).as_deref(),
+            Some(req_id.as_str())
+        );
+    }
+
+    #[test]
+    fn remote_rename_correlates_four_legs_with_move_id_meta_and_nlink_after_delete() {
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-a", "team-dev");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("src.txt");
+        let dst_path = dir.path().join("dst.txt");
+        std::fs::write(&src_path, "secret").expect("write src");
+        std::fs::write(&dst_path, "old-dst").expect("write dst");
+        let src_meta = probe_file_meta(&src_path, false)
+            .expect("src meta")
+            .file_meta;
+        let dst_meta = probe_file_meta(&dst_path, false)
+            .expect("dst meta")
+            .file_meta;
+
+        let src_approved = ApprovedPath::under_home(src_path.clone(), Some(dir.path()));
+        let dst_approved = ApprovedPath::under_home(dst_path.clone(), Some(dir.path()));
+        let governed = GovernedBox::assigned("box-1");
+        let principal = Principal::agent();
+
+        let admitted = engine
+            .admit_fs_pair(
+                &governed,
+                &principal,
+                &src_approved,
+                &dst_approved,
+                FsOperation::Rename,
+                |_| Some(FsOperation::RemoveFile),
+            )
+            .expect("rename admitted");
+
+        // Record Leg 2 (source read), Leg 3 (dest delete), Leg 4 (dest move) as Shell/Script do.
+        engine
+            .record(
+                &governed,
+                &principal,
+                &admitted.source_read_id,
+                &Outcome::Fs {
+                    path: Path::new("~/src.txt"),
+                    operation: FsOperation::ReadContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record read");
+        engine
+            .record(
+                &governed,
+                &principal,
+                admitted.removal_id.as_ref().expect("removal id"),
+                &Outcome::Fs {
+                    path: Path::new("~/dst.txt"),
+                    operation: FsOperation::RemoveFile,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record delete");
+        engine
+            .record(
+                &governed,
+                &principal,
+                &admitted.destination_id,
+                &Outcome::Fs {
+                    path: Path::new("~/dst.txt"),
+                    operation: FsOperation::Rename,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record dest move");
+        engine.shutdown_remote();
+
+        let seen = grimsel.requests();
+        let decides: Vec<_> = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /v1/decide"))
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(decides.len(), 4, "expected 4 rename legs");
+
+        // Leg 1 & Leg 4 share the exact same move_id, move_src, move_dst, and source file_meta.
+        let move_id = decides[0]["envelope"]["move_id"]
+            .as_str()
+            .expect("leg 1 move_id");
+        assert_eq!(decides[3]["envelope"]["move_id"].as_str(), Some(move_id));
+        assert_eq!(decides[0]["envelope"]["move_src"], "~/src.txt");
+        assert_eq!(decides[0]["envelope"]["move_dst"], "~/dst.txt");
+        assert_eq!(decides[3]["envelope"]["move_src"], "~/src.txt");
+        assert_eq!(decides[3]["envelope"]["move_dst"], "~/dst.txt");
+        assert_eq!(decides[0]["envelope"]["file_meta"]["inode"], src_meta.inode);
+        assert_eq!(decides[1]["envelope"]["file_meta"]["inode"], src_meta.inode);
+        assert_eq!(decides[2]["envelope"]["file_meta"]["inode"], dst_meta.inode);
+        assert_eq!(decides[3]["envelope"]["file_meta"]["inode"], src_meta.inode);
+
+        // Verify Leg 3 delete record carries dest file_meta & nlink_after_delete == 0,
+        // and Leg 4 move record carries the same move_id and source file_meta.
+        assert!(!admitted.source_move_id.as_str().is_empty());
+        let records: Vec<_> = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /v1/record"))
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[1]["event"]["action"]["id"], "fs:delete");
+        assert_eq!(records[1]["envelope"]["file_meta"]["inode"], dst_meta.inode);
+        assert_eq!(records[1]["envelope"]["nlink_after_delete"], 0);
+        assert_eq!(records[2]["event"]["action"]["id"], "fs:move");
+        assert_eq!(records[2]["envelope"]["move_id"].as_str(), Some(move_id));
+        assert_eq!(records[2]["envelope"]["file_meta"]["inode"], src_meta.inode);
+    }
+
+    #[test]
+    fn remote_engine_maps_forbidden_no_match_log_only_and_indeterminate_outcomes() {
+        let grimsel = MockGrimsel::start(|line, body| {
+            if line.starts_with("POST /v1/agents/heartbeat") {
+                (
+                    "200 OK",
+                    r#"{"ok":true,"server_ts_ns":1,"current_generation":2}"#.to_string(),
+                )
+            } else if line.starts_with("POST /v1/decide") {
+                let action = body["event"]["action"]["id"].as_str().unwrap_or_default();
+                if action == "fs:read" {
+                    (
+                        "200 OK",
+                        r#"{"decision":"deny","ts_ns":2,"request_id":"r","generation":2,"policy_hash":"h","determining_policies":[{"id":"forbid_secret","revision":"1"}]}"#.to_string(),
+                    )
+                } else if action == "fs:delete" {
+                    (
+                        "200 OK",
+                        r#"{"decision":"deny","ts_ns":3,"request_id":"r","generation":2,"policy_hash":"h","determining_policies":[]}"#.to_string(),
+                    )
+                } else {
+                    ("200 OK", ALLOW_BODY.to_string())
+                }
+            } else {
+                ("200 OK", RECORDED_BODY.to_string())
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = ApprovedPath::under_home(dir.path().join("a.txt"), Some(dir.path()));
+        let governed = GovernedBox::assigned("box-1");
+        let principal = Principal::agent();
+
+        // Enforcing mode: Forbidden vs NoMatch
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-a", "team-dev");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg.clone()).expect("open enforcing");
+
+        let (forbid_decision, req_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &path,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(matches!(
+            forbid_decision,
+            Decision::Deny {
+                reason: DenyReason::Forbidden,
+                ..
+            }
+        ));
+        assert_eq!(forbid_decision.attribution().len(), 1);
+        assert_eq!(
+            forbid_decision.attribution()[0].rule.as_str(),
+            "forbid_secret"
+        );
+        assert!(req_id.is_none());
+
+        let (nomatch_decision, req_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &path,
+                operation: FsOperation::RemoveFile,
+            },
+        );
+        assert!(matches!(
+            nomatch_decision,
+            Decision::Deny {
+                reason: DenyReason::NoMatch,
+                ..
+            }
+        ));
+        assert!(req_id.is_none());
+
+        // Indeterminate outcome routes via background indeterminate worker and flushes on shutdown.
+        let (allow_decision, req_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &path,
+                operation: FsOperation::WriteContent,
+            },
+        );
+        assert!(allow_decision.is_allow());
+        let req_id = req_id.expect("write req id");
+        engine
+            .record(
+                &governed,
+                &principal,
+                &req_id,
+                &Outcome::Fs {
+                    path: Path::new("~/a.txt"),
+                    operation: FsOperation::WriteContent,
+                    result: FsResult::Indeterminate,
+                },
+            )
+            .expect("indeterminate record");
+        engine.shutdown_remote();
+
+        // Log-only mode lets a remote Deny through with would_deny set.
+        let log_only = PolicyEngine::open_remote(cfg)
+            .expect("open log_only")
+            .log_only();
+        let (decision, req_id) = log_only.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &path,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+        assert_eq!(decision.would_deny(), Some(&DenyReason::Forbidden));
+        assert!(req_id.is_some());
+        log_only.shutdown_remote();
+
+        // Verify the indeterminate record reached the mock grimsel server before shutdown returned.
+        let seen = grimsel.requests();
+        assert!(
+            seen.iter().any(|(line, body)| {
+                line.starts_with("POST /v1/record") && body["event"]["action"]["id"] == "fs:write"
+            }),
+            "expected indeterminate fs:write record to flush before shutdown"
+        );
+    }
+
+    #[test]
+    fn remote_record_preserves_in_flight_metadata_across_descriptor_issued_then_completed() {
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-write-meta", "team-dev");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("staged.txt");
+        let approved = ApprovedPath::under_home(target.clone(), Some(dir.path()));
+        let governed = GovernedBox::assigned("box-1");
+        let principal = Principal::agent();
+
+        let (decision, req_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &approved,
+                operation: FsOperation::WriteContent,
+            },
+        );
+        assert!(decision.is_allow());
+        let req_id = req_id.expect("request id");
+        assert_eq!(engine.in_flight_len_for_test(), 1);
+
+        // Direct DescriptorIssued report must keep the in-flight entry intact.
+        engine
+            .record(
+                &governed,
+                &principal,
+                &req_id,
+                &Outcome::Fs {
+                    path: Path::new("~/staged.txt"),
+                    operation: FsOperation::WriteContent,
+                    result: FsResult::DescriptorIssued,
+                },
+            )
+            .expect("descriptor issued record");
+        assert_eq!(
+            engine.in_flight_len_for_test(),
+            1,
+            "DescriptorIssued must retain in-flight metadata until terminal outcome"
+        );
+
+        // Now create the file and report terminal Completed; host_path must still be available
+        // to re-probe (dev, inode) and then remove the in-flight entry.
+        std::fs::write(&target, "payload").expect("write staged file");
+        let expected_meta = probe_file_meta(&target, true)
+            .expect("probe staged")
+            .file_meta;
+        engine
+            .record(
+                &governed,
+                &principal,
+                &req_id,
+                &Outcome::Fs {
+                    path: Path::new("~/staged.txt"),
+                    operation: FsOperation::WriteContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("completed record");
+        assert_eq!(engine.in_flight_len_for_test(), 0);
+        engine.shutdown_remote();
+
+        let seen = grimsel.requests();
+        let records: Vec<_> = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /v1/record"))
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[1]["envelope"]["file_meta"]["dev"],
+            expected_meta.dev
+        );
+        assert_eq!(
+            records[1]["envelope"]["file_meta"]["inode"],
+            expected_meta.inode
+        );
+    }
+
+    #[test]
+    fn remote_record_maps_buffered_to_outcome_kept_and_permanent_to_evaluation() {
+        let mode = Arc::new(AtomicU64::new(0));
+        let mode_bg = Arc::clone(&mode);
+        let grimsel = MockGrimsel::start(move |line, _| {
+            if line.starts_with("POST /v1/agents/heartbeat") {
+                (
+                    "200 OK",
+                    r#"{"ok":true,"server_ts_ns":1,"current_generation":1}"#.to_string(),
+                )
+            } else if line.starts_with("POST /v1/decide") {
+                ("200 OK", ALLOW_BODY.to_string())
+            } else {
+                match mode_bg.load(Ordering::Acquire) {
+                    0 => ("200 OK", RECORDED_BODY.to_string()),
+                    1 => ("503 Service Unavailable", "busy".to_string()),
+                    _ => (
+                        "400 Bad Request",
+                        r#"{"error":{"code":"INVALID","message":"bad event","details":[]}}"#
+                            .to_string(),
+                    ),
+                }
+            }
+        });
+
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-record-errors", "team-dev");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let governed = GovernedBox::assigned("box-1");
+        let principal = Principal::agent();
+        let req = Request::ShellExec {
+            command: "true",
+            program: "true",
+            args: &[],
+            cwd: "/tmp",
+        };
+        let outcome = Outcome::ShellRun {
+            command: "true",
+            program: "true",
+            args: &[],
+            cwd: "/tmp",
+            status: 0,
+        };
+
+        // 1. Confirmed -> Ok
+        let (_, id1) = engine.decide(&governed, &principal, &req);
+        assert!(
+            engine
+                .record(&governed, &principal, &id1.unwrap(), &outcome)
+                .is_ok()
+        );
+
+        // 2. Permanent 400 -> PolicyError::Evaluation (NOT OutcomeKept)
+        let (_, id2) = engine.decide(&governed, &principal, &req);
+        mode.store(2, Ordering::Release);
+        let perm_err = engine
+            .record(&governed, &principal, &id2.unwrap(), &outcome)
+            .expect_err("400 must fail");
+        assert!(
+            matches!(perm_err, PolicyError::Evaluation(_)),
+            "permanent rejection must not be OutcomeKept, got: {perm_err:?}"
+        );
+
+        // 3. Transient 503 -> PolicyError::OutcomeKept (buffered for replay)
+        let (_, id3) = engine.decide(&governed, &principal, &req);
+        mode.store(1, Ordering::Release);
+        let kept_err = engine
+            .record(&governed, &principal, &id3.unwrap(), &outcome)
+            .expect_err("503 must return OutcomeKept");
+        assert!(
+            matches!(kept_err, PolicyError::OutcomeKept(_)),
+            "buffered transient failure must be OutcomeKept, got: {kept_err:?}"
+        );
+
+        // 4. Subsequent decide flushes the buffered record once server recovers.
+        mode.store(0, Ordering::Release);
+        let (decision, id4) = engine.decide(&governed, &principal, &req);
+        assert!(decision.is_allow());
+        assert!(id4.is_some());
+        engine.shutdown_remote();
+    }
+
+    #[test]
+    fn in_flight_table_survives_long_lived_head_and_fails_closed_at_capacity_without_eviction() {
+        // 1. Unit-level churn test: 1 long-lived head entry + 5,500 short out-of-order requests.
+        let mut table = InFlightTable::default();
+        let make_entry = |name: &str| InFlightRequest {
+            host_path: Some(PathBuf::from(format!("/tmp/{name}"))),
+            reported_path: Some(format!("~/{name}")),
+            file_meta: None,
+            pre_nlink: None,
+            is_dir: false,
+            move_envelope: None,
+            linked_source_move_id: None,
+        };
+        assert!(table.try_reserve());
+        table.commit("head-0".to_string(), make_entry("head"));
+
+        for i in 0..5500usize {
+            let key = format!("short-{i:05}");
+            assert!(table.try_reserve(), "reservation failed at iteration {i}");
+            table.commit(key.clone(), make_entry(&key));
+            let removed = table.take(&key).expect("remove short entry");
+            assert_eq!(
+                removed.reported_path.as_deref(),
+                Some(format!("~/{key}").as_str())
+            );
+        }
+        assert_eq!(table.len(), 1);
+        assert_eq!(
+            table.get("head-0").and_then(|e| e.reported_path.as_deref()),
+            Some("~/head")
+        );
+
+        // 2. Fill remaining slots up to MAX_IN_FLIGHT_REQUESTS (4096) and verify 4097th fails
+        //    closed without evicting any of the 4096 live entries.
+        for i in 1..MAX_IN_FLIGHT_REQUESTS {
+            assert!(table.try_reserve(), "should reserve slot {i}");
+            table.commit(format!("live-{i:04}"), make_entry(&format!("live-{i:04}")));
+        }
+        assert_eq!(table.len(), MAX_IN_FLIGHT_REQUESTS);
+        assert!(
+            !table.try_reserve(),
+            "4097th reservation must be refused without evicting live entries"
+        );
+        assert_eq!(table.len(), MAX_IN_FLIGHT_REQUESTS);
+        assert!(table.get("head-0").is_some(), "head entry must stay intact");
+        assert!(
+            table.get("live-0001").is_some(),
+            "earliest live entry must stay intact"
+        );
+
+        // 3. End-to-end RemoteAuthority check at capacity returns InternalFault for Request::Fs
+        //    without hitting grimsel, while non-filesystem requests do not touch InFlightTable.
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-in-flight-cap", "team-dev");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let remote = RemoteAuthority::open(cfg).expect("open remote");
+        {
+            let mut guard = remote.in_flight.lock().expect("in_flight lock");
+            for i in 0..MAX_IN_FLIGHT_REQUESTS {
+                assert!(guard.try_reserve());
+                guard.commit(format!("slot-{i:04}"), make_entry(&format!("slot-{i:04}")));
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs_path = ApprovedPath::under_home(dir.path().join("cap.txt"), Some(dir.path()));
+        let (decision, req_id) = remote.decide_with_envelope(
+            &Request::Fs {
+                path: &fs_path,
+                operation: FsOperation::ReadContent,
+            },
+            None,
+            None,
+        );
+        assert!(matches!(
+            decision,
+            Decision::Deny {
+                reason: DenyReason::InternalFault,
+                ..
+            }
+        ));
+        assert!(req_id.is_none());
+        assert_eq!(remote.in_flight_len(), MAX_IN_FLIGHT_REQUESTS);
+        assert!(
+            !grimsel
+                .requests()
+                .iter()
+                .any(|(line, _)| line.starts_with("POST /v1/decide")),
+            "capacity overflow for Request::Fs must fail closed before calling remote PDP"
+        );
+        remote.shutdown();
+    }
+
+    #[test]
+    fn remote_grimsel_config_debug_redacts_tokens() {
+        const SYNTH_AUTH: &str = "SYNTH_GRIMSEL_AUTH_bb11cc22";
+        const SYNTH_DELEG: &str = "SYNTH_GRIMSEL_DELEG_dd33ee44";
+
+        let mut cfg =
+            RemoteGrimselConfig::new("http://127.0.0.1:8080", "agent-token-redact", "team-sec");
+        cfg.auth_token = Some(SYNTH_AUTH.to_string());
+        cfg.delegation_token = Some(SYNTH_DELEG.to_string());
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains(SYNTH_AUTH), "Debug leaked auth token: {dbg}");
+        assert!(
+            !dbg.contains(SYNTH_DELEG),
+            "Debug leaked delegation token: {dbg}"
+        );
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn remote_business_deny_with_errors_maps_to_forbidden_and_unattributed_error_to_internal_fault()
+    {
+        let grimsel = MockGrimsel::start(|line, body| {
+            if line.starts_with("POST /v1/agents/heartbeat") {
+                (
+                    "200 OK",
+                    r#"{"ok":true,"server_ts_ns":1,"current_generation":1}"#.to_string(),
+                )
+            } else if line.starts_with("POST /v1/decide") {
+                match body["event"]["action"]["id"].as_str().unwrap_or_default() {
+                    "http:request" => (
+                        "200 OK",
+                        r#"{"decision":"deny","ts_ns":2,"request_id":"r","generation":1,"policy_hash":"h","determining_policies":[{"id":"ifc_flow_control","revision":"builtin"}],"errors":["principal taint label is not cleared for target sink"]}"#.to_string(),
+                    ),
+                    "shell:exec" => (
+                        "200 OK",
+                        r#"{"decision":"deny","ts_ns":3,"request_id":"r","generation":1,"policy_hash":"h","determining_policies":[],"errors":["cedar evaluation fault"]}"#.to_string(),
+                    ),
+                    _ => ("200 OK", ALLOW_BODY.to_string()),
+                }
+            } else {
+                ("200 OK", RECORDED_BODY.to_string())
+            }
+        });
+
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-business-deny", "team-dev");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let governed = GovernedBox::assigned("box-1");
+        let principal = Principal::agent();
+
+        // Business denial (IFC/budget/quarantine) carrying both determining_policies and errors
+        // must map to DenyReason::Forbidden, not InternalFault.
+        let (ifc_decision, req_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Http {
+                host: "api.example.com",
+                port: 443,
+                method: "POST",
+                path: "/exfil",
+                body_bytes: 16,
+                intercepted: true,
+                websocket: false,
+            },
+        );
+        assert!(matches!(
+            ifc_decision,
+            Decision::Deny {
+                reason: DenyReason::Forbidden,
+                ..
+            }
+        ));
+        assert_eq!(
+            ifc_decision.attribution()[0].rule.as_str(),
+            "ifc_flow_control"
+        );
+        assert!(req_id.is_none());
+
+        // Error-bearing denial with NO determining_policies must map to InternalFault.
+        let (fault_decision, req_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::ShellExec {
+                command: "echo hi",
+                program: "echo",
+                args: &[],
+                cwd: "/tmp",
+            },
+        );
+        assert!(matches!(
+            fault_decision,
+            Decision::Deny {
+                reason: DenyReason::InternalFault,
+                ..
+            }
+        ));
+        assert!(req_id.is_none());
+        engine.shutdown_remote();
+    }
+
+    #[test]
+    fn remote_delete_distinguishes_dir_vs_hardlinked_file_and_fails_closed_on_invalid_path() {
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-delete-nlink", "team-dev");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let governed = GovernedBox::assigned("box-1");
+        let principal = Principal::agent();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 1. Directory removal: POSIX empty dir has st_nlink == 2, must report nlink_after_delete == 0.
+        let sub_dir = dir.path().join("empty-dir");
+        std::fs::create_dir(&sub_dir).expect("create subdir");
+        let sub_dir_approved = ApprovedPath::under_home(sub_dir.clone(), Some(dir.path()));
+        let (decision, dir_req_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &sub_dir_approved,
+                operation: FsOperation::RemoveDir,
+            },
+        );
+        assert!(decision.is_allow());
+        std::fs::remove_dir(&sub_dir).expect("remove subdir");
+        engine
+            .record(
+                &governed,
+                &principal,
+                &dir_req_id.unwrap(),
+                &Outcome::Fs {
+                    path: Path::new("~/empty-dir"),
+                    operation: FsOperation::RemoveDir,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record rmdir");
+
+        // 2. Hardlinked regular file removal: pre_nlink == 2, must report nlink_after_delete == 1.
+        let file_a = dir.path().join("linked-a.txt");
+        let file_b = dir.path().join("linked-b.txt");
+        std::fs::write(&file_a, "shared").expect("write linked-a");
+        std::fs::hard_link(&file_a, &file_b).expect("hardlink");
+        let file_a_approved = ApprovedPath::under_home(file_a.clone(), Some(dir.path()));
+        let (decision, file_req_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &file_a_approved,
+                operation: FsOperation::RemoveFile,
+            },
+        );
+        assert!(decision.is_allow());
+        std::fs::remove_file(&file_a).expect("unlink linked-a");
+        engine
+            .record(
+                &governed,
+                &principal,
+                &file_req_id.unwrap(),
+                &Outcome::Fs {
+                    path: Path::new("~/linked-a.txt"),
+                    operation: FsOperation::RemoveFile,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record unlink");
+
+        // 3. Invalid path (traverses above root) must fail closed without contacting remote PDP.
+        let bad_path = ApprovedPath::under_home(PathBuf::from("/../escape"), None);
+        let (bad_decision, bad_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &bad_path,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(matches!(
+            bad_decision,
+            Decision::Deny {
+                reason: DenyReason::InternalFault,
+                ..
+            }
+        ));
+        assert!(bad_id.is_none());
+
+        engine.shutdown_remote();
+
+        let seen = grimsel.requests();
+        let records: Vec<_> = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /v1/record"))
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["envelope"]["nlink_after_delete"], 0);
+        assert_eq!(records[1]["envelope"]["nlink_after_delete"], 1);
+    }
+
+    #[test]
+    fn non_fs_decide_only_requests_never_consume_in_flight_slots_past_capacity() {
+        let grimsel = MockGrimsel::start_keep_alive();
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-nonfs-slots", "team-dev");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let governed = GovernedBox::assigned("box-1");
+        let principal = Principal::agent();
+
+        let connect_req = Request::Connect {
+            host: "api.example.com",
+            ip: None,
+            port: 443,
+        };
+        let mcp_list_req = Request::McpCall {
+            server: "demo",
+            method: "tools/list",
+            tool: None,
+            prompt: None,
+            uri: None,
+            arguments: None,
+        };
+
+        // Issue > 4096 decide-only non-Fs requests (DNS resolutions + MCP list discovery) without
+        // ever calling `record`. `InFlightTable` must remain at 0 throughout.
+        for i in 0..4500usize {
+            let req = if i % 2 == 0 {
+                &connect_req
+            } else {
+                &mcp_list_req
+            };
+            let (decision, req_id) = engine.decide(&governed, &principal, req);
+            assert!(
+                decision.is_allow(),
+                "non-fs decide #{i} unexpectedly denied: {decision:?}"
+            );
+            assert!(req_id.is_some());
+        }
+        assert_eq!(engine.in_flight_len_for_test(), 0);
+
+        // 4501st non-Fs AND Fs decisions must still succeed cleanly.
+        let (d_conn, _) = engine.decide(&governed, &principal, &connect_req);
+        assert!(d_conn.is_allow());
+        let (d_mcp, _) = engine.decide(&governed, &principal, &mcp_list_req);
+        assert!(d_mcp.is_allow());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = ApprovedPath::under_home(dir.path().join("ok.txt"), Some(dir.path()));
+        let (d_fs, fs_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &path,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(d_fs.is_allow());
+        assert_eq!(engine.in_flight_len_for_test(), 1);
+        drop(fs_id);
+        assert_eq!(
+            engine.in_flight_len_for_test(),
+            0,
+            "dropping unused Fs RequestId must reclaim its lease automatically"
+        );
+        engine.shutdown_remote();
+    }
+
+    #[test]
+    fn fs_descriptor_issued_and_dropped_request_ids_reclaim_in_flight_slots_past_capacity() {
+        let grimsel = MockGrimsel::start_keep_alive();
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-fs-lease", "team-dev");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let governed = GovernedBox::assigned("box-1");
+        let principal = Principal::agent();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("opened.txt");
+        std::fs::write(&target, "data").expect("write target");
+        let approved = ApprovedPath::under_home(target, Some(dir.path()));
+        let fs_req = Request::Fs {
+            path: &approved,
+            operation: FsOperation::ReadContent,
+        };
+        let desc_outcome = Outcome::Fs {
+            path: Path::new("~/opened.txt"),
+            operation: FsOperation::ReadContent,
+            result: FsResult::DescriptorIssued,
+        };
+
+        // 1. Verify Arc lease reference counting: cloning preserves the slot until the final
+        //    clone drops, even after a `DescriptorIssued` report.
+        {
+            let (decision, req_id) = engine.decide(&governed, &principal, &fs_req);
+            assert!(decision.is_allow());
+            let req_id = req_id.expect("req id");
+            let cloned = req_id.clone();
+            assert_eq!(engine.in_flight_len_for_test(), 1);
+            engine
+                .record(&governed, &principal, &req_id, &desc_outcome)
+                .expect("descriptor issued");
+            assert_eq!(engine.in_flight_len_for_test(), 1);
+            drop(cloned);
+            assert_eq!(
+                engine.in_flight_len_for_test(),
+                1,
+                "dropping non-final clone must keep lease active"
+            );
+            drop(req_id);
+            assert_eq!(
+                engine.in_flight_len_for_test(),
+                0,
+                "dropping final RequestId clone must reclaim slot"
+            );
+        }
+
+        // 2. Run 4500 consecutive `decide(Fs)` -> `record(DescriptorIssued)` -> `drop(RequestId)`
+        //    cycles (matching Linux seccomp `openat` / single-stage descriptor open).
+        for i in 0..4500usize {
+            let (decision, req_id) = engine.decide(&governed, &principal, &fs_req);
+            assert!(
+                decision.is_allow(),
+                "fs decide #{i} unexpectedly denied: {decision:?}"
+            );
+            let req_id = req_id.expect("fs request id");
+            engine
+                .record(&governed, &principal, &req_id, &desc_outcome)
+                .expect("record descriptor issued");
+            drop(req_id);
+        }
+        assert_eq!(engine.in_flight_len_for_test(), 0);
+
+        // 4501st filesystem decision must still be admitted cleanly.
+        let (final_decision, final_id) = engine.decide(&governed, &principal, &fs_req);
+        assert!(final_decision.is_allow());
+        assert_eq!(engine.in_flight_len_for_test(), 1);
+        drop(final_id);
+        assert_eq!(engine.in_flight_len_for_test(), 0);
+
+        engine.shutdown_remote();
+    }
+}

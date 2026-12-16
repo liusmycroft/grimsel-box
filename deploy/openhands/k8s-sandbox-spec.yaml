@@ -1,0 +1,185 @@
+# Grimsel Box — OpenHands Kubernetes Sandbox Spec / PodTemplate
+#
+# 用途：
+#   作为 OpenHands Kubernetes Runtime / Super Admin Custom Sandbox Spec 的 Pod 模板基底。
+#   注册 Custom Sandbox Spec 时，把下面的 `.template.spec` 作为 Sandbox Pod 规格，
+#   把镜像、环境变量、卷与资源配额映射到 OpenHands 的 Sandbox Spec 模板字段。
+#
+# 字段与 OpenHands Sandbox Spec 的对应关系：
+#   - OpenHands Sandbox image            -> template.spec.containers[0].image
+#   - OpenHands Sandbox 工作目录          -> /workspace（volumeMounts + volumes）
+#   - OpenHands 会话环境变量              -> template.spec.containers[0].env
+#   - OpenHands Sandbox 资源配额          -> template.spec.containers[0].resources
+#   - OpenHands Pod 安全上下文            -> template.spec.securityContext / hostUsers
+#   - 私有状态目录                        -> /tmp/grimsel-box-state
+#   - 沙箱独立可写 HOME                   -> /tmp/grimsel-agent-home
+#
+# 部署前必须替换：
+#   - metadata.namespace（如使用命名空间级注册）
+#   - image 中的仓库地址与不可变 digest
+#   - GRIMSEL_URL、GRIMSEL_GROUP_ID
+#   - OPENHANDS_CONVERSATION_ID（由 OpenHands 会话创建时注入，或由 Sandbox Spec 模板变量渲染）
+#   - Secret `grimsel-sandbox`（scoped-token 必填，delegation-token / task-id 可选）
+#   - Secret 中的模型 API 密钥（anthropic-api-key / openai-api-key 可选）
+#
+# 安全基线（与 examples/cloud-deployments/eks/run.py 对齐）：
+#   - Pod 级 hostUsers: false（Kubernetes User Namespaces，隔离 Pod 与宿主 UID 映射）
+#   - automountServiceAccountToken: false（沙箱内不暴露集群 ServiceAccount Token）
+#   - 容器以非 root 运行，禁止提权，关闭特权模式，丢弃全部 Linux capabilities
+#   - procMount: Unmasked（允许 grimsel-box 内层沙箱自行挂载新的 /proc）
+#   - seccompProfile: Unconfined（仅放行外层容器创建内层沙箱所需的
+#     unshare / mount / umount2 / pivot_root 等系统调用；内层工作负载的
+#     seccomp-BPF 过滤器由 grimsel-box 在沙箱内部自行施加）
+#   - 集群准入控制（Admission Webhook / Pod Security）必须保留以上三个字段，
+#     不得将 hostUsers 改写为 null、procMount 改写为 Default、
+#     或把 seccompProfile 改写为 RuntimeDefault。
+#
+# 说明：
+#   - 运行用户固定为 openhands：UID 10001 / GID 10001，与官方
+#     ghcr.io/openhands/agent-server 镜像 /etc/passwd 中的 openhands 用户一致。
+#     strands-box 启动时会调用 libc::getpwuid(getuid()) 校验当前 UID 在 /etc/passwd
+#     中存在有效非 root 用户名，因此 runAsUser 不得随意改成未登记 UID，也不得使用 root。
+#   - grimsel-box 需要写临时目录、/workspace、/tmp/grimsel-box-state 与
+#     /tmp/grimsel-agent-home；容器保持非 root 时这些目录必须属于 UID/GID 10001
+#     或由 fsGroup 10001 授予组写权限。
+apiVersion: v1
+kind: PodTemplate
+metadata:
+  name: grimsel-box-openhands-sandbox
+  labels:
+    app.kubernetes.io/name: grimsel-box-openhands
+    app.kubernetes.io/component: sandbox
+    app.kubernetes.io/part-of: grimsel
+template:
+  metadata:
+    labels:
+      app.kubernetes.io/name: grimsel-box-openhands
+      app.kubernetes.io/component: sandbox
+      app.kubernetes.io/part-of: grimsel
+  spec:
+    # ------------------------------------------------------------------
+    # Pod 级隔离：User Namespaces、禁用 ServiceAccount Token、非 root 组
+    # ------------------------------------------------------------------
+    hostUsers: false
+    automountServiceAccountToken: false
+    securityContext:
+      # 与 /etc/passwd 中 openhands 用户一致；保证挂载卷对 GID 10001 可写。
+      # strands-box 启动时调用 getpwuid(getuid())，runAsUser 必须匹配有效非 root 用户。
+      fsGroup: 10001
+      fsGroupChangePolicy: OnRootMismatch
+    # 保持基础镜像原有 entrypoint：tini -- /usr/local/bin/openhands-agent-server
+    # 不要在 Sandbox Spec 中覆盖 command/args，除非 OpenHands 版本明确要求。
+    containers:
+      - name: openhands-agent-server
+        image: "REPLACE_WITH_REGISTRY/grimsel-box-openhands@sha256:REPLACE_WITH_DIGEST"
+        imagePullPolicy: IfNotPresent
+        # --------------------------------------------------------------
+        # 容器级安全上下文：外层容器放宽到内层沙箱所需的最小集合，
+        # 内层实际隔离由 grimsel-box 的 Linux namespaces + seccomp-BPF 完成。
+        # --------------------------------------------------------------
+        securityContext:
+          runAsNonRoot: true
+          # 与官方 OpenHands 镜像 /etc/passwd 中的 openhands 用户一致（UID/GID 10001）。
+          # strands-box 会调用 getpwuid(getuid()) 解析 /etc/passwd 中的用户名。
+          runAsUser: 10001
+          runAsGroup: 10001
+          allowPrivilegeEscalation: false
+          privileged: false
+          capabilities:
+            drop:
+              - ALL
+          # 允许 grimsel-box 在内层沙箱中挂载独立 /proc。
+          procMount: Unmasked
+          # 放行内层沙箱创建所需的系统调用；内层 seccomp 由 grimsel-box 自行施加。
+          seccompProfile:
+            type: Unconfined
+        # --------------------------------------------------------------
+        # 环境变量：由 grimsel-box [grimsel] 配置解析逻辑读取（支持 GRIMSEL_* /
+        # DBOX_* 前缀覆盖）。GRIMSEL_DELEGATION_TOKEN 与 GRIMSEL_TASK_ID 为可选项，
+        # 未注入时 grimsel-box 按无委托令牌的普通 Agent 身份运行。
+        # --------------------------------------------------------------
+        env:
+          - name: GRIMSEL_URL
+            value: "http://dbox-server.grimsel.svc.cluster.local:8080"
+          - name: GRIMSEL_GROUP_ID
+            value: "team-dev"
+          - name: GRIMSEL_SCOPED_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: grimsel-sandbox
+                key: scoped-token
+          - name: GRIMSEL_DELEGATION_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: grimsel-sandbox
+                key: delegation-token
+                optional: true
+          - name: GRIMSEL_TASK_ID
+            valueFrom:
+              secretKeyRef:
+                name: grimsel-sandbox
+                key: task-id
+                optional: true
+          # 模型 API 密钥（可选）：wrapper 读取后在 BOX_DIR 之外动态生成
+          # [egress.anthropic] / [egress.openai] 幻影令牌路由。
+          - name: ANTHROPIC_API_KEY
+            valueFrom:
+              secretKeyRef:
+                name: grimsel-sandbox
+                key: anthropic-api-key
+                optional: true
+          - name: OPENAI_API_KEY
+            valueFrom:
+              secretKeyRef:
+                name: grimsel-sandbox
+                key: openai-api-key
+                optional: true
+          # 沙箱内独立可写 HOME，与 /workspace 及 box_dir 隔离。
+          - name: HOME
+            value: "/tmp/grimsel-agent-home"
+          # OpenHands 会话 ID 用于 Panel 1 按 conversation_id 关联 Agent，
+          # 也用于 wrapper 生成默认 GRIMSEL_AGENT_ID：oh-<kind>-<conversation_id>。
+          - name: OPENHANDS_CONVERSATION_ID
+            value: "REPLACE_WITH_OPENHANDS_CONVERSATION_ID"
+          # 可选：需要显式覆盖 Agent 身份时注入；省略时由 ACP wrapper 自动生成。
+          # - name: GRIMSEL_AGENT_ID
+          #   value: "oh-claude-REPLACE_WITH_CONVERSATION_ID"
+        # --------------------------------------------------------------
+        # 挂载：工作区与 grimsel-box 私有状态目录分卷隔离，
+        # 禁止把状态目录放在 /workspace 之下，避免被工作负载直接改写。
+        # --------------------------------------------------------------
+        volumeMounts:
+          - name: workspace
+            mountPath: /workspace
+          - name: grimsel-box-state
+            mountPath: /tmp/grimsel-box-state
+          - name: grimsel-agent-home
+            mountPath: /tmp/grimsel-agent-home
+        # --------------------------------------------------------------
+        # 资源配额示例：按 OpenHands 会话负载类型调整。
+        # --------------------------------------------------------------
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+            ephemeral-storage: "1Gi"
+          limits:
+            cpu: "2"
+            memory: "4Gi"
+            ephemeral-storage: "4Gi"
+    volumes:
+      # 生产环境可替换为 PVC 或 OpenHands 平台注入的持久卷。
+      - name: workspace
+        emptyDir:
+          sizeLimit: "2Gi"
+      # grimsel-box 状态目录（wrapper 默认在 /tmp/grimsel-box-state/<kind>-<conversation_id>
+      # 下创建 0700 目录）。该卷不得以 noexec 挂载（默认磁盘 emptyDir 允许执行），否则内层
+      # user namespace 重挂 box_dir/bin 为可执行时会触发 EPERM。生产环境如需跨 Pod 恢复，
+      # 可替换为仅挂载到该容器的 PVC。
+      - name: grimsel-box-state
+        emptyDir:
+          sizeLimit: "1Gi"
+      # 沙箱内独立可写 HOME，与工作区和 box_dir 隔离。
+      - name: grimsel-agent-home
+        emptyDir:
+          sizeLimit: "512Mi"

@@ -1,0 +1,77 @@
+# Grimsel Box Core configuration for Codex ACP (`codex-acp`) in OpenHands.
+#
+# Policy decisions, dynamic policy hot-reload, deny audit, delegation checks, and cross-agent
+# taint IFC are delegated to `grimsel` via `[grimsel]`, so `policy` is intentionally omitted.
+# Runtime identity and per-conversation state isolation are injected via environment overrides
+# (`GRIMSEL_URL`, `GRIMSEL_AGENT_ID`, `GRIMSEL_GROUP_ID`, `GRIMSEL_BOX_DIR`, `GRIMSEL_SCOPED_TOKEN`,
+# `GRIMSEL_DELEGATION_TOKEN`, `OPENHANDS_CONVERSATION_ID`).
+# When `OPENAI_API_KEY` is present in the outer environment, `run-acp-in-grimsel-box.sh`
+# dynamically appends `[egress.openai]` phantom-token injection outside `box_dir`.
+
+name = "oh-codex"
+box_dir = "/tmp/grimsel-box-state/oh-codex"
+
+[grimsel]
+url = "http://127.0.0.1:8080"
+agent_id = "oh-codex"
+group_id = "openhands"
+token_env = "GRIMSEL_SCOPED_TOKEN"
+delegation_env = "GRIMSEL_DELEGATION_TOKEN"
+conversation_id_env = "OPENHANDS_CONVERSATION_ID"
+heartbeat_interval_secs = 15
+
+[agent]
+# Invoke Node directly on the canonical package entrypoint so CJS/ESM module resolution
+# stays under `/usr/local/lib/node_modules`, and disable Codex's own nested sandbox
+# (`sandbox_mode="danger-full-access"`) because `strands-box` provides outer containment.
+command = [
+  "/usr/local/bin/node",
+  "/usr/local/lib/node_modules/@agentclientprotocol/codex-acp/dist/index.js",
+  "-c",
+  'sandbox_mode="danger-full-access"',
+  "-c",
+  "check_for_update_on_startup=false",
+]
+workspace = "/workspace"
+
+# Literal environment passed to the contained agent (Box supplies proxy, CA bundle, PWD, USER).
+# `HOME` points to `/tmp/grimsel-agent-home` (pre-created with 1777 in the image and disjoint
+# from `box_dir`); inside Linux containment `/tmp` is a private writable tmpfs so agent state
+# stays isolated per conversation without exposing the operator's host home directory.
+[agent.env]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+LANG = "C.UTF-8"
+TERM = "xterm-256color"
+COLORTERM = "truecolor"
+HOME = "/tmp/grimsel-agent-home"
+TMPDIR = "/tmp"
+# Inside Linux containment `/tmp` is a fresh private writable tmpfs; point `CODEX_HOME`
+# at `/tmp` directly because `codex` rejects a non-existent `CODEX_HOME` directory.
+CODEX_HOME = "/tmp"
+NO_COLOR = "1"
+
+# Direct Linux containment grants for runtime dependencies only.
+# `/workspace` files are intentionally not granted directly here so file reads/writes flow
+# through Box's mediated Shell/Python broker and `grimsel` policy + taint tracking.
+# Note: top-level system roots (`/usr`, `/bin`, `/etc`) and directory symlinks (`/lib`, `/lib64`)
+# are forbidden by Box's containment floor; Box preserves `/bin` and `/lib*` links automatically.
+[agent.filesystem]
+read = [
+  "/usr/lib",
+  "/usr/local/lib/node_modules",
+  "/etc/ssl",
+  "/etc/ca-certificates",
+  "/usr/share/ca-certificates",
+]
+read_file = [
+  "/etc/ld.so.cache",
+  "/etc/resolv.conf",
+  "/etc/hosts",
+  "/etc/nsswitch.conf",
+  "/etc/passwd",
+]
+exec = [
+  "/usr/bin/env",
+  "/usr/local/bin/node",
+  "/usr/local/lib/node_modules",
+]

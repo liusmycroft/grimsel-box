@@ -1,0 +1,123 @@
+# Grimsel Box — OpenHands App (Docker Mode) + Dedicated Mutating Docker Socket Proxy
+#
+# 用途：
+#   无需修改官方 `ghcr.io/openhands/openhands:latest` 镜像代码，通过独立 Sidecar
+#   `grimsel-docker-proxy` 代理 Docker Unix Socket：
+#     1. 仅为匹配 `TARGET_IMAGES` + `sandbox_spec_id` 标签 + `oh-agent-server-` 名称前缀的
+#        Grimsel 沙箱容器自动注入：
+#        - `HostConfig.SecurityOpt`: `seccomp=unconfined`, `apparmor=unconfined`
+#        - `HostConfig.MaskedPaths`: `[]`, `HostConfig.ReadonlyPaths`: `[]`
+#          （Docker Engine API 对 `systempaths=unconfined` 的标准字段）
+#        - `HostConfig.Tmpfs`: `/tmp/grimsel-box-state:rw,mode=1777,exec` 与
+#          `/tmp/grimsel-agent-home:rw,mode=1777`
+#     2. 当为代理配置 `GRIMSEL_ADMIN_TOKEN`（或 `DBOX_ADMIN_TOKEN`）时，代理会在每个匹配沙箱
+#        创建时自动调用 `POST /v1/tokens` 签发独立的每沙箱 Scoped Token 与唯一 `GRIMSEL_AGENT_ID`
+#        / `OPENHANDS_CONVERSATION_ID` 注入沙箱 `Env`，并在容器创建失败或删除时自动调用
+#        `DELETE /v1/tokens/{token_id}` 吊销令牌；`openhands-app` 自身不持有静态令牌或 Admin 令牌。
+#     3. 非 Grimsel 镜像的容器原样透传，不注入任何宽松安全选项。
+#     4. 严格解析 JSON（拒绝大小写混淆与重复键）、强制拒绝 `Privileged: true`、危险 `CapAdd`、
+#        调用方自填 `SecurityOpt`/`MaskedPaths`/`ReadonlyPaths`、`Devices`/`GroupAdd`、敏感宿主路径
+#        与 `docker.sock`/代理 socket 挂载、以及带 `DriverOpts` 的卷创建；并将容器与卷严格限制在
+#        `oh-agent-server-*` 前缀与 `openhands-workspace-*` 卷内，无法读写或删除宿主机其他服务容器。
+#
+# 使用方式（在 grimsel-box/deploy/openhands/ 目录执行）：
+#   # 1. 先在工作区根目录构建最新运行时镜像 `grimsel-box-openhands:local`
+#   # 2. 启动完整 OpenHands App + 代理栈（自动按沙箱签发/吊销 Grimsel Token）：
+#   export DBOX_ADMIN_TOKEN='<Grimsel Admin Bearer Token>'
+#   docker compose -f docker-compose.openhands-app.yml up -d --build
+#
+# 审计验证：
+#   - `docker inspect openhands-app --format '{{json .Mounts}}'` 不含宿主机 `/var/run/docker.sock`
+#   - `docker compose -f docker-compose.openhands-app.yml ps` 两个容器均达到 `(healthy)`
+services:
+  grimsel-docker-proxy:
+    build:
+      context: ./docker-socket-proxy
+      dockerfile: Dockerfile
+    image: "${GRIMSEL_DOCKER_PROXY_IMAGE:-grimsel-docker-proxy:local}"
+    container_name: grimsel-docker-proxy
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      UPSTREAM_DOCKER_SOCK: "/var/run/docker.sock"
+      LISTEN_DOCKER_SOCK: "/run/grimsel-docker-proxy/docker.sock"
+      LISTEN_SOCK_MODE: "${LISTEN_SOCK_MODE:-0666}"
+      TARGET_IMAGES: "${TARGET_IMAGES:-${AGENT_SERVER_IMAGE_REPOSITORY:-grimsel-box-openhands}:${AGENT_SERVER_IMAGE_TAG:-local}}"
+      TARGET_LABEL_KEY: "${TARGET_LABEL_KEY:-sandbox_spec_id}"
+      TARGET_CONTAINER_PREFIX: "${TARGET_CONTAINER_PREFIX:-oh-agent-server-}"
+      ALLOWED_VOLUME_PREFIX: "${ALLOWED_VOLUME_PREFIX:-openhands-workspace-}"
+      INJECT_SECURITY_OPT: "${INJECT_SECURITY_OPT:-seccomp=unconfined,apparmor=unconfined}"
+      INJECT_UNCONFINED_SYSTEMPATHS: "${INJECT_UNCONFINED_SYSTEMPATHS:-true}"
+      INJECT_STATE_TMPFS: "${INJECT_STATE_TMPFS:-/tmp/grimsel-box-state:rw,mode=1777,exec;/tmp/grimsel-agent-home:rw,mode=1777}"
+      SCOPED_CONTAINER_ACCESS: "${SCOPED_CONTAINER_ACCESS:-true}"
+      SELF_CONTAINER_NAME: "grimsel-docker-proxy"
+      ALLOW_KVM_DEVICE: "${ALLOW_KVM_DEVICE:-false}"
+      ALLOW_HOST_NETWORK: "${ALLOW_HOST_NETWORK:-false}"
+      # 持久化容器 ID -> Grimsel ScopedToken 账本（原子写入 0600），跨代理重启仍可精准吊销令牌。
+      STATE_FILE: "${STATE_FILE:-/var/lib/grimsel-docker-proxy/tokens.json}"
+      # 自动按沙箱签发与吊销 Grimsel Scoped Token（GRIMSEL_ADMIN_TOKEN / DBOX_ADMIN_TOKEN 为空时关闭）。
+      GRIMSEL_ADMIN_URL: "${GRIMSEL_ADMIN_URL:-http://host.docker.internal:8080}"
+      GRIMSEL_ADMIN_TOKEN: "${GRIMSEL_ADMIN_TOKEN:-${DBOX_ADMIN_TOKEN:-}}"
+      GRIMSEL_AGENT_URL: "${GRIMSEL_AGENT_URL:-${GRIMSEL_URL:-http://host.docker.internal:8080}}"
+      GRIMSEL_GROUP_ID: "${GRIMSEL_GROUP_ID:-openhands}"
+      GRIMSEL_TOKEN_TTL_SECS: "${GRIMSEL_TOKEN_TTL_SECS:-3600}"
+      GRIMSEL_TOKEN_AMBIENT: "${GRIMSEL_TOKEN_AMBIENT:-true}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - grimsel-docker-proxy-sock:/run/grimsel-docker-proxy
+      - grimsel-docker-proxy-state:/var/lib/grimsel-docker-proxy
+    healthcheck:
+      test: ["CMD", "/grimsel-docker-proxy", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 3s
+
+  openhands-app:
+    # 保持上游官方镜像 100% 未修改。
+    image: "${OPENHANDS_APP_IMAGE:-ghcr.io/openhands/openhands:latest}"
+    container_name: openhands-app
+    restart: unless-stopped
+    depends_on:
+      grimsel-docker-proxy:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${OPENHANDS_PORT:-3000}:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      # OpenHands 仅通过 grimsel-docker-proxy 访问 Docker API，不直接挂载宿主 /var/run/docker.sock。
+      # 说明（App UID 与 Agent Server UID 分离）：
+      #   - `SANDBOX_USER_ID=0` 仅用于绕过官方 `/app/entrypoint.sh` 对宿主 `/var/run/docker.sock`
+      #     执行 `stat` 的逻辑（该环境变量仅影响 `openhands-app` 容器自身，不影响动态拉起的
+      #     `grimsel-box-openhands` Agent Server 沙箱——沙箱始终以镜像内非 root UID/GID 10001 运行）。
+      #   - 如需连 `openhands-app` 本身也以非 root 运行，请参考 README §2.4 的 `NO_SETUP=true` +
+      #     `user: "10001:10001"` 模式（需提前将宿主机 `${OPENHANDS_STATE_DIR}` 归属到对应 UID）。
+      DOCKER_HOST: "unix:///run/grimsel-docker-proxy/docker.sock"
+      SANDBOX_USER_ID: "${SANDBOX_USER_ID:-0}"
+      AGENT_SERVER_IMAGE_REPOSITORY: "${AGENT_SERVER_IMAGE_REPOSITORY:-grimsel-box-openhands}"
+      AGENT_SERVER_IMAGE_TAG: "${AGENT_SERVER_IMAGE_TAG:-local}"
+      ENABLE_ACP: "${ENABLE_ACP:-true}"
+      LOG_ALL_EVENTS: "${LOG_ALL_EVENTS:-true}"
+      SANDBOX_VOLUMES: "${SANDBOX_VOLUMES:-}"
+      # 不在 App 层配置静态 GRIMSEL_SCOPED_TOKEN；每沙箱独立 Token/Agent ID 由 grimsel-docker-proxy 自动签发注入。
+      OH_AGENT_SERVER_ENV: '{"GRIMSEL_URL":"${GRIMSEL_URL:-http://host.docker.internal:8080}","GRIMSEL_GROUP_ID":"${GRIMSEL_GROUP_ID:-openhands}","HOME":"/tmp/grimsel-agent-home"}'
+    volumes:
+      - grimsel-docker-proxy-sock:/run/grimsel-docker-proxy
+      - "${OPENHANDS_STATE_DIR:-/var/tmp/openhands-local-state}:/.openhands"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+volumes:
+  grimsel-docker-proxy-sock:
+  grimsel-docker-proxy-state:

@@ -1,0 +1,70 @@
+# Grimsel Box Core configuration for OpenCode ACP (`opencode acp`) in OpenHands.
+#
+# Policy decisions, dynamic policy hot-reload, deny audit, delegation checks, and cross-agent
+# taint IFC are delegated to `grimsel` via `[grimsel]`, so `policy` is intentionally omitted.
+# Runtime identity and per-conversation state isolation are injected via environment overrides
+# (`GRIMSEL_URL`, `GRIMSEL_AGENT_ID`, `GRIMSEL_GROUP_ID`, `GRIMSEL_BOX_DIR`, `GRIMSEL_SCOPED_TOKEN`,
+# `GRIMSEL_DELEGATION_TOKEN`, `OPENHANDS_CONVERSATION_ID`).
+# When `ANTHROPIC_API_KEY` and/or `OPENAI_API_KEY` are present in the outer environment,
+# `run-acp-in-grimsel-box.sh` dynamically appends `[egress.anthropic]` / `[egress.openai]`
+# phantom-token injection outside `box_dir`.
+
+name = "oh-opencode"
+box_dir = "/tmp/grimsel-box-state/oh-opencode"
+
+[grimsel]
+url = "http://127.0.0.1:8080"
+agent_id = "oh-opencode"
+group_id = "openhands"
+token_env = "GRIMSEL_SCOPED_TOKEN"
+delegation_env = "GRIMSEL_DELEGATION_TOKEN"
+conversation_id_env = "OPENHANDS_CONVERSATION_ID"
+heartbeat_interval_secs = 15
+
+[agent]
+command = ["opencode", "acp"]
+workspace = "/workspace"
+
+# Literal environment passed to the contained agent (Box supplies proxy, CA bundle, PWD, USER).
+# `HOME` and XDG directories point under `/tmp/grimsel-agent-home` (pre-created with 1777 in the
+# image and disjoint from `box_dir`); inside Linux containment `/tmp` is a private writable tmpfs
+# so agent state stays isolated per conversation without exposing the operator's host home.
+[agent.env]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+LANG = "C.UTF-8"
+TERM = "xterm-256color"
+COLORTERM = "truecolor"
+HOME = "/tmp/grimsel-agent-home"
+TMPDIR = "/tmp"
+XDG_CONFIG_HOME = "/tmp/grimsel-agent-home/.config"
+XDG_DATA_HOME = "/tmp/grimsel-agent-home/.local/share"
+XDG_CACHE_HOME = "/tmp/grimsel-agent-home/.cache"
+XDG_STATE_HOME = "/tmp/grimsel-agent-home/.local/state"
+OPENCODE_DISABLE_AUTOUPDATE = "1"
+NO_COLOR = "1"
+
+# Direct Linux containment grants for runtime dependencies only.
+# `/workspace` files are intentionally not granted directly here so file reads/writes flow
+# through Box's mediated Shell/Python broker and `grimsel` policy + taint tracking.
+# Note: top-level system roots (`/usr`, `/bin`, `/etc`) and directory symlinks (`/lib`, `/lib64`)
+# are forbidden by Box's containment floor; Box preserves `/bin` and `/lib*` links automatically.
+[agent.filesystem]
+read = [
+  "/usr/lib",
+  "/usr/local/lib/node_modules",
+  "/etc/ssl",
+  "/etc/ca-certificates",
+  "/usr/share/ca-certificates",
+]
+read_file = [
+  "/etc/ld.so.cache",
+  "/etc/resolv.conf",
+  "/etc/hosts",
+  "/etc/nsswitch.conf",
+  "/etc/passwd",
+]
+exec = [
+  "/usr/bin/env",
+  "/usr/local/bin/node",
+  "/usr/local/lib/node_modules",
+]

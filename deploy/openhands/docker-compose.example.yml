@@ -1,0 +1,91 @@
+# Grimsel Box — 本地 Docker Compose 联调模板
+#
+# 使用方式（在 grimsel-box/deploy/openhands/ 目录执行）：
+#   mkdir -p workspace && sudo chown -R 10001:10001 workspace
+#   docker compose -f docker-compose.example.yml config
+#   docker compose -f docker-compose.example.yml build
+#   docker compose -f docker-compose.example.yml run --rm grimsel-openhands \
+#     /usr/local/bin/run-acp-in-grimsel-box.sh claude
+#
+# 版本说明：
+#   - 使用 Docker Compose v2（`docker compose` 插件，Compose Specification），
+#     顶层不写旧版 `version:` 字段。
+#   - `systempaths=unconfined` 需要较新的 Docker Engine 支持；旧版 Docker Engine
+#     会以未知 security option 拒绝启动，此时请升级 Docker Engine 与 Compose v2。
+#   - 不要改用 `privileged: true`。以下 security_opt 仅放开内层沙箱建立所需的
+#     系统调用、AppArmor 路径限制与 /proc 系统路径隐藏，不授予容器宿主特权。
+#
+# security_opt 各项作用：
+#   - seccomp:unconfined
+#       关闭 Docker 默认 seccomp 过滤器，放行 grimsel-box 创建内层沙箱所需的
+#       unshare / mount / umount2 / pivot_root 等系统调用。
+#   - apparmor:unconfined
+#       关闭外层 AppArmor 配置对 user namespace 与挂载路径的限制。
+#   - systempaths=unconfined
+#       取消 Docker 默认对 /proc 等系统路径的屏蔽与只读挂载限制，
+#       允许 grimsel-box 在内层沙箱中挂载新的 /proc。
+#   内层工作负载的 seccomp-BPF 与文件系统策略仍由 grimsel-box 自己施加。
+#
+# UID/GID 与挂载权限说明：
+#   - 镜像内 `openhands` 用户为 UID 10001 / GID 10001，strands-box 启动时会调用
+#     getpwuid(getuid()) 校验 /etc/passwd，因此容器固定以 10001:10001 运行。
+#   - `/tmp/grimsel-box-state` 使用 tmpfs（mode=1777,exec），`/tmp/grimsel-agent-home` 使用
+#     tmpfs（mode=1777），避免宿主机 UID 1000 的 0700 目录在容器 UID 10001 下出现
+#     Permission denied；`/tmp/grimsel-box-state` 必须显式带 `exec`，因为 Docker 默认给
+#     tmpfs 施加 `noexec`，会导致 Linux userns 内层沙箱把 `box_dir/bin` 重挂为可执行时
+#     触发 EPERM（error[B0119]）。
+#   - `./workspace` 以宿主机绑定挂载提供时，需要让容器 UID 10001 可写：
+#       sudo chown -R 10001:10001 ./workspace
+#     或改用命名卷（例如 `grimsel-workspace:/workspace`）。
+services:
+  grimsel-openhands:
+    build:
+      # 从父工作区根目录构建，确保 Dockerfile 可拷贝 grimsel-box 与 grimsel 依赖。
+      context: ../../..
+      dockerfile: grimsel-box/deploy/openhands/Dockerfile
+      args:
+        INSTALL_CLAUDE_ACP: "${INSTALL_CLAUDE_ACP:-true}"
+        INSTALL_CODEX_ACP: "${INSTALL_CODEX_ACP:-true}"
+        INSTALL_OPENCODE: "${INSTALL_OPENCODE:-true}"
+        # 以下构建参数与 Dockerfile ARG 对齐，需要覆盖时取消注释：
+        # RUST_IMAGE: "${RUST_IMAGE:-rust:1.98.1-bookworm}"
+        # OPENHANDS_BASE_IMAGE: "${OPENHANDS_BASE_IMAGE:-ghcr.io/openhands/agent-server:latest-python}"
+        # OPENHANDS_USER: "${OPENHANDS_USER:-openhands}"
+        # OPENHANDS_UID: "${OPENHANDS_UID:-10001}"
+        # OPENHANDS_GID: "${OPENHANDS_GID:-10001}"
+        # NODE_VERSION: "${NODE_VERSION:-22.21.0}"
+    image: "${GRIMSEL_BOX_IMAGE:-grimsel-box-openhands:local}"
+    container_name: grimsel-openhands-sandbox
+    # 与镜像内 /etc/passwd 的 openhands 用户 UID/GID 一致。
+    user: "10001:10001"
+    working_dir: /workspace
+    security_opt:
+      - seccomp:unconfined
+      - apparmor:unconfined
+      - systempaths=unconfined
+    environment:
+      # 默认访问宿主机上监听的 grimsel dbox-server（端口 8080）。
+      GRIMSEL_URL: "${GRIMSEL_URL:-http://host.docker.internal:8080}"
+      GRIMSEL_GROUP_ID: "${GRIMSEL_GROUP_ID:-team-dev}"
+      GRIMSEL_SCOPED_TOKEN: "${GRIMSEL_SCOPED_TOKEN:-}"
+      GRIMSEL_DELEGATION_TOKEN: "${GRIMSEL_DELEGATION_TOKEN:-}"
+      GRIMSEL_TASK_ID: "${GRIMSEL_TASK_ID:-}"
+      OPENHANDS_CONVERSATION_ID: "${OPENHANDS_CONVERSATION_ID:-conv-local-001}"
+      # 沙箱内独立可写 HOME。
+      HOME: "/tmp/grimsel-agent-home"
+      # 模型 API 凭证由 wrapper 生成本地 [egress.anthropic] / [egress.openai]
+      # 幻影令牌路由，真实密钥只留在 grimsel-box 可信进程内。
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+    # Linux 上把 host.docker.internal 解析到宿主机网关；Docker Desktop 原生支持。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # 工作区：对应 OpenHands 的 /workspace；需对齐 UID/GID 10001:10001。
+      - "${WORKSPACE_DIR:-./workspace}:/workspace"
+    # 容器内私有状态与 HOME 使用 tmpfs，root 启动时自动创建为 1777，非 root UID 10001 可写。
+    # Docker 默认以 noexec 挂载 tmpfs；`/tmp/grimsel-box-state` 必须带 `exec`，允许内层沙箱
+    # 将 `box_dir/bin` 别名目录以只读可执行方式挂载。
+    tmpfs:
+      - /tmp/grimsel-box-state:mode=1777,exec
+      - /tmp/grimsel-agent-home:mode=1777

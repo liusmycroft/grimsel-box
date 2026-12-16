@@ -1,0 +1,351 @@
+//! Incremental response redaction with credential-sized retained state.
+
+use std::fmt;
+
+use zeroize::Zeroizing;
+
+use crate::attach::{REDACTION, redact_in_str};
+use crate::{InjectMode, Secret};
+
+/// An owned response scrubber that retains a credential-sized tail between body chunks.
+pub struct ResponseRedactor {
+    secret: Zeroizing<String>,
+    fallback: Zeroizing<Vec<usize>>,
+    matched: usize,
+    pending: Zeroizing<Vec<u8>>,
+    /// The scrubber for the credential's next wire form, fed this one's output.
+    next: Option<Box<ResponseRedactor>>,
+}
+
+impl ResponseRedactor {
+    /// Build one scrubber per wire form of `secret` under `inject`, each feeding the next.
+    pub(crate) fn new(secret: &Secret, inject: &InjectMode) -> Self {
+        let chain = crate::legs::wire_forms(inject, secret.as_str())
+            .into_iter()
+            .rev()
+            .fold(None, |next, form| {
+                Some(Box::new(Self::for_form(form, next)))
+            });
+        *chain.expect("a credential always has its literal form")
+    }
+
+    fn for_form(secret: Zeroizing<String>, next: Option<Box<Self>>) -> Self {
+        let needle = secret.as_bytes();
+        let mut fallback = Zeroizing::new(vec![0; needle.len()]);
+        for index in 1..needle.len() {
+            let mut matched = fallback[index - 1];
+            while matched > 0 && needle[index] != needle[matched] {
+                matched = fallback[matched - 1];
+            }
+            if needle[index] == needle[matched] {
+                matched += 1;
+            }
+            fallback[index] = matched;
+        }
+        Self {
+            pending: Zeroizing::new(Vec::with_capacity(needle.len() - 1)),
+            secret,
+            fallback,
+            matched: 0,
+            next,
+        }
+    }
+
+    /// Replace secret occurrences in one header value, returning `None` when it needs no edit.
+    pub fn redact_header(&self, value: &str) -> Option<String> {
+        let forms = std::iter::successors(Some(self), |redactor| redactor.next.as_deref())
+            .map(|redactor| redactor.secret.as_str());
+        redact_in_str(value, forms)
+    }
+
+    /// Consume a body chunk and return safe bytes, with allocation bounded by the chunk and credential sizes.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let needle = self.secret.as_bytes();
+        let mut output = Vec::with_capacity(self.pending.len() + self.matched + chunk.len());
+        output.extend_from_slice(&self.pending);
+        self.pending.clear();
+        for &byte in chunk {
+            while self.matched > 0 && byte != needle[self.matched] {
+                let retained = self.fallback[self.matched - 1];
+                output.extend_from_slice(&needle[..self.matched - retained]);
+                self.matched = retained;
+            }
+            if byte == needle[self.matched] {
+                self.matched += 1;
+                if self.matched == needle.len() {
+                    output.extend_from_slice(REDACTION.as_bytes());
+                    self.matched = 0;
+                }
+            } else {
+                output.push(byte);
+            }
+        }
+        // Pad the held prefix to a fixed tail so partial matches do not change release boundaries.
+        let retained = (needle.len() - 1 - self.matched).min(output.len());
+        let ready = output.len() - retained;
+        self.pending.extend_from_slice(&output[ready..]);
+        output.truncate(ready);
+        match &mut self.next {
+            // A later form can still sit in this output, so the copy is wiped when dropped. Best effort:
+            // a form shorter than the marker can grow `output` and release an unwiped allocation.
+            Some(next) => next.push(&Zeroizing::new(output)),
+            None => output,
+        }
+    }
+
+    /// Release the retained tail at clean body completion; drop the scrubber instead on failure.
+    pub fn finish(self) -> Vec<u8> {
+        let mut output = Vec::with_capacity(self.pending.len() + self.matched);
+        output.extend_from_slice(&self.pending);
+        output.extend_from_slice(&self.secret.as_bytes()[..self.matched]);
+        match self.next {
+            Some(mut next) => {
+                let mut scanned = next.push(&Zeroizing::new(output));
+                scanned.extend(next.finish());
+                scanned
+            }
+            None => output,
+        }
+    }
+}
+
+impl fmt::Debug for ResponseRedactor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponseRedactor").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Destination, Inbound, Redactions};
+
+    fn secret(value: &str) -> Secret {
+        Secret::new(Zeroizing::new(value.to_owned()), "test://redaction").unwrap()
+    }
+
+    /// A placement whose only wire form is the literal secret.
+    fn bearer() -> InjectMode {
+        InjectMode::header("Bearer {}", None).unwrap()
+    }
+
+    fn whole_body(secret: &Secret, inject: &InjectMode, body: &[u8]) -> Vec<u8> {
+        Redactions::scan(
+            &Inbound {
+                destination: Destination {
+                    host: "api.example.com",
+                    port: 443,
+                    path: "/",
+                },
+                headers: &[],
+                body,
+            },
+            secret,
+            inject,
+        )
+        .and_then(|redactions| redactions.body().map(<[u8]>::to_vec))
+        .unwrap_or_else(|| body.to_vec())
+    }
+
+    #[test]
+    fn events_stream_with_a_credential_sized_tail() {
+        let mut redactor = ResponseRedactor::new(&secret("sk_secret_abcdef"), &bearer());
+        let event = b"data: {\"text\":\"hello\"}\n\n";
+        let mut output = redactor.push(event);
+        assert_eq!(output, event[..event.len() - 15]);
+        for chunk in [
+            b"data: sk_sec".as_slice(),
+            b"ret_abc",
+            b"def\n\n",
+            b"last: sk_sec",
+        ] {
+            output.extend(redactor.push(chunk));
+        }
+        output.extend(redactor.finish());
+        assert_eq!(
+            output,
+            b"data: {\"text\":\"hello\"}\n\ndata: [REDACTED]\n\nlast: sk_sec"
+        );
+    }
+
+    #[test]
+    fn partial_matches_do_not_change_chunk_release() {
+        let chunks: &[&[u8]] = &[b"data: abc", b"d", b"", b"efg", b" more abc"];
+        for value in ["abcdefX", "abcdYYY", "abZZZZZ", "XXXXXXX"] {
+            let mut redactor = ResponseRedactor::new(&secret(value), &bearer());
+            let mut received = Vec::new();
+            let mut released = 0;
+            for chunk in chunks {
+                received.extend_from_slice(chunk);
+                let ready = received.len().saturating_sub(value.len() - 1);
+                assert_eq!(
+                    redactor.push(chunk),
+                    received[released..ready],
+                    "partial matches must not affect which bytes are ready"
+                );
+                released = ready;
+            }
+            assert_eq!(redactor.finish(), received[released..]);
+        }
+    }
+
+    #[test]
+    fn every_partition_matches_whole_body_greedy_redaction() {
+        for secret_len in 1..=4 {
+            for secret_bits in 0..(1 << secret_len) {
+                let value: String = (0..secret_len)
+                    .map(|index| {
+                        if secret_bits & (1 << index) == 0 {
+                            'a'
+                        } else {
+                            'b'
+                        }
+                    })
+                    .collect();
+                let secret = secret(&value);
+                for body_len in 0..=7 {
+                    for body_bits in 0..(1 << body_len) {
+                        let body: Vec<u8> = (0..body_len)
+                            .map(|index| {
+                                if body_bits & (1 << index) == 0 {
+                                    b'a'
+                                } else {
+                                    b'b'
+                                }
+                            })
+                            .collect();
+                        let expected = whole_body(&secret, &bearer(), &body);
+                        for first in 0..=body.len() {
+                            for second in first..=body.len() {
+                                let mut redactor = ResponseRedactor::new(&secret, &bearer());
+                                let mut actual = redactor.push(&body[..first]);
+                                actual.extend(redactor.push(&body[first..second]));
+                                actual.extend(redactor.push(&body[second..]));
+                                actual.extend(redactor.finish());
+                                assert_eq!(
+                                    actual, expected,
+                                    "secret {value:?}, body {body:?}, splits {first}/{second}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn byte_boundaries_preserve_binary_data_and_redact_utf8_secrets() {
+        let secret = secret("clé🔑");
+        let mut body = vec![0, 255, b'c'];
+        body.extend_from_slice("clé🔑clé🔑!".as_bytes());
+        body.extend_from_slice(&[128, 0]);
+        let mut redactor = ResponseRedactor::new(&secret, &bearer());
+        let mut actual = Vec::new();
+        for byte in &body {
+            actual.extend(redactor.push(std::slice::from_ref(byte)));
+        }
+        actual.extend(redactor.finish());
+        assert_eq!(actual, whole_body(&secret, &bearer(), &body));
+    }
+
+    #[test]
+    fn a_long_stream_retains_only_credential_sized_state() {
+        let secret = secret(&format!("{}B", "A".repeat(127)));
+        let mut redactor = ResponseRedactor::new(&secret, &bearer());
+        let secret_capacity = redactor.secret.capacity();
+        let fallback_capacity = redactor.fallback.capacity();
+        let pending_capacity = redactor.pending.capacity();
+        let chunk = [b'A'; 8192];
+        let mut emitted = 0;
+        for _ in 0..4096 {
+            let output = redactor.push(&chunk);
+            assert!(output.iter().all(|byte| *byte == b'A'));
+            emitted += output.len();
+            assert!(redactor.matched < secret.as_str().len());
+            assert!(redactor.pending.len() + redactor.matched < secret.as_str().len());
+            assert_eq!(redactor.secret.capacity(), secret_capacity);
+            assert_eq!(redactor.fallback.capacity(), fallback_capacity);
+            assert_eq!(redactor.pending.capacity(), pending_capacity);
+        }
+        emitted += redactor.finish().len();
+        assert_eq!(emitted, chunk.len() * 4096);
+    }
+
+    /// The password `pw` sits inside the base64 text `dTpwdw==`, so the scan order decides the result.
+    #[test]
+    fn every_partition_of_a_basic_auth_body_matches_whole_body_redaction() {
+        let secret = secret("u:pw");
+        let inject = InjectMode::basic_auth();
+        let body = b"a u:pw b dTpwdw== c pw d dTpwdw=u:p";
+        let expected = whole_body(&secret, &inject, body);
+        assert_eq!(
+            expected,
+            b"a [REDACTED] b [REDACTED] c [REDACTED] d dT[REDACTED]dw=u:p"
+        );
+        for first in 0..=body.len() {
+            for second in first..=body.len() {
+                let mut redactor = ResponseRedactor::new(&secret, &inject);
+                let mut actual = redactor.push(&body[..first]);
+                actual.extend(redactor.push(&body[first..second]));
+                actual.extend(redactor.push(&body[second..]));
+                actual.extend(redactor.finish());
+                assert_eq!(actual, expected, "splits {first}/{second}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_basic_auth_stream_retains_only_credential_sized_state() {
+        let mut redactor = ResponseRedactor::new(
+            &secret("fake-user:fake-pass-0123"),
+            &InjectMode::basic_auth(),
+        );
+        let capacities = |redactor: &ResponseRedactor| -> Vec<[usize; 3]> {
+            std::iter::successors(Some(redactor), |form| form.next.as_deref())
+                .map(|form| {
+                    assert!(form.pending.len() + form.matched < form.secret.len());
+                    [
+                        form.secret.capacity(),
+                        form.fallback.capacity(),
+                        form.pending.capacity(),
+                    ]
+                })
+                .collect()
+        };
+        let initial = capacities(&redactor);
+        assert_eq!(initial.len(), 3, "the pair, its base64, and the password");
+        let chunk = [b'f'; 8192];
+        let mut emitted = 0;
+        for _ in 0..256 {
+            emitted += redactor.push(&chunk).len();
+            assert_eq!(capacities(&redactor), initial);
+        }
+        emitted += redactor.finish().len();
+        assert_eq!(emitted, chunk.len() * 256);
+    }
+
+    /// A prefix held from an earlier chunk is released into the buffer `push` already sized for it.
+    #[test]
+    fn a_released_prefix_does_not_grow_the_output_buffer() {
+        let mut redactor = ResponseRedactor::new(&secret("private-value"), &bearer());
+        assert!(redactor.push(b"private-valu").is_empty());
+        // The mismatch releases the twelve held bytes beside the one-byte chunk.
+        let released = redactor.push(b"X");
+        assert_eq!(released, b"p");
+        assert!(released.capacity() <= 12 + 1);
+    }
+
+    #[test]
+    fn header_edits_and_debug_do_not_expose_the_credential() {
+        let mut redactor = ResponseRedactor::new(&secret("private-value"), &bearer());
+        assert_eq!(
+            redactor.redact_header("echo private-value, private-value"),
+            Some("echo [REDACTED], [REDACTED]".to_owned())
+        );
+        assert_eq!(redactor.redact_header("application/json"), None);
+        assert!(redactor.push(b"private-").is_empty());
+        let debug = format!("{redactor:?}");
+        assert!(!debug.contains("private"));
+    }
+}

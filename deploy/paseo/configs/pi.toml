@@ -1,0 +1,67 @@
+# Grimsel Box Core template for Pi coding agent launched via Paseo `launchWrap`.
+#
+# Policy decisions, dynamic policy hot-reload, deny audit, delegation checks, and cross-agent
+# taint IFC are delegated to `grimsel` via `[grimsel]`, so `policy` is intentionally omitted.
+# Before starting Pi, Paseo writes temporary helper artifacts under the host system temp dir
+# (`paseo-pi-extension-*`, `paseo-pi-mcp-*`, `paseo-pi-session-*`) and passes them via
+# `--extension`, `--mcp-config`, and `--session`. `run-paseo-in-grimsel-box.sh` inspects those
+# arguments and bind-mounts only those narrow `/tmp/<subpath>` directories inside Linux containment's
+# private `/tmp` (`read` for extension/MCP, `read`+`write` for session copy), leaving all other
+# host `/tmp` entries hidden.
+# When `ANTHROPIC_API_KEY` and/or `OPENAI_API_KEY` are set, the wrapper appends `[egress.*]`.
+
+name = "paseo-pi"
+box_dir = "/tmp/grimsel-box-paseo-state/paseo-pi"
+
+[grimsel]
+url = "http://127.0.0.1:8080"
+agent_id = "paseo-pi"
+group_id = "paseo"
+token_env = "GRIMSEL_SCOPED_TOKEN"
+delegation_env = "GRIMSEL_DELEGATION_TOKEN"
+conversation_id_env = "GRIMSEL_CONVERSATION_ID"
+heartbeat_interval_secs = 15
+
+[agent]
+# Replaced dynamically by `run-paseo-in-grimsel-box.sh` with the wrapped command and `--cwd`.
+command = ["pi"]
+workspace = "/workspace"
+
+# Literal environment passed to the contained agent (Box supplies proxy, CA bundle, PWD, USER).
+# `HOME`, `TMPDIR`, and `PI_CODING_AGENT_DIR` are overridden per agent by the wrapper to isolated
+# `0700` directories outside `box_dir`.
+[agent.env]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+LANG = "C.UTF-8"
+TERM = "xterm-256color"
+COLORTERM = "truecolor"
+HOME = "/tmp/grimsel-box-paseo-home/paseo-pi"
+TMPDIR = "/tmp/grimsel-box-paseo-tmp/paseo-pi"
+PI_CODING_AGENT_DIR = "/tmp/grimsel-box-paseo-home/paseo-pi/.pi"
+NO_COLOR = "1"
+
+# Direct Linux containment grants for runtime dependencies only.
+# Workspace files are intentionally NOT granted directly here so file reads/writes flow through
+# Box's mediated Shell/Python broker and `grimsel` policy + taint tracking.
+# Note: top-level system roots (`/usr`, `/bin`, `/etc`, `/usr/share`, `/tmp`) are forbidden by
+# Box's containment floor; use explicit narrow subpaths such as `/usr/share/ca-certificates`.
+[agent.filesystem]
+read = [
+  "/usr/lib",
+  "/usr/local/lib/node_modules",
+  "/etc/ssl",
+  "/etc/ca-certificates",
+  "/usr/share/ca-certificates",
+]
+read_file = [
+  "/etc/ld.so.cache",
+  "/etc/resolv.conf",
+  "/etc/hosts",
+  "/etc/nsswitch.conf",
+  "/etc/passwd",
+]
+exec = [
+  "/usr/bin/env",
+  "/usr/local/bin/node",
+  "/usr/local/lib/node_modules",
+]
