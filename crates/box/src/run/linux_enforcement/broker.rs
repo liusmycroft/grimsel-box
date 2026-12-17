@@ -1405,21 +1405,19 @@ pub(super) fn entry_request(
                 source.leaf.as_ptr(),
             )),
             libc::SYS_unlinkat => {
-                let remove = || {
-                    notify::checked(libc::unlinkat(
-                        source.parent.as_raw_fd(),
-                        source.leaf.as_ptr(),
-                        if rmdir { libc::AT_REMOVEDIR } else { 0 },
-                    ))
-                };
+                let flags = if rmdir { libc::AT_REMOVEDIR } else { 0 };
                 match execution {
-                    EntryExecution::Guarded(guard) => guard.effect(
+                    EntryExecution::Guarded(guard) => guard.unlinkat(
                         &source.parent,
                         source.object.as_ref().ok_or("unlink identity absent")?,
-                        None,
-                        remove,
+                        &source.leaf,
+                        flags,
                     ),
-                    EntryExecution::ReadWritePrivateTmp(_) => remove(),
+                    EntryExecution::ReadWritePrivateTmp(_) => notify::checked(libc::unlinkat(
+                        source.parent.as_raw_fd(),
+                        source.leaf.as_ptr(),
+                        flags,
+                    )),
                 }
             }
             _ => {
@@ -1429,24 +1427,25 @@ pub(super) fn entry_request(
                 } else {
                     libc::RENAME_NOREPLACE
                 };
-                let move_entry = || {
-                    notify::checked(libc::syscall(
+                match execution {
+                    EntryExecution::Guarded(guard) => guard.renameat2(
+                        &source.parent,
+                        source.object.as_ref().ok_or("rename identity absent")?,
+                        &source.leaf,
+                        &destination.parent,
+                        destination.object.as_ref(),
+                        &destination.leaf,
+                        flags as i32,
+                    ),
+                    EntryExecution::ReadWritePrivateTmp(_) => notify::checked(libc::syscall(
                         libc::SYS_renameat2,
                         source.parent.as_raw_fd(),
                         source.leaf.as_ptr(),
                         destination.parent.as_raw_fd(),
                         destination.leaf.as_ptr(),
                         flags,
-                    ) as i32)
-                };
-                match execution {
-                    EntryExecution::Guarded(guard) => guard.effect(
-                        &source.parent,
-                        source.object.as_ref().ok_or("rename identity absent")?,
-                        Some((&destination.parent, destination.object.as_ref())),
-                        move_entry,
-                    ),
-                    EntryExecution::ReadWritePrivateTmp(_) => move_entry(),
+                    )
+                        as i32),
                 }
             }
         }
