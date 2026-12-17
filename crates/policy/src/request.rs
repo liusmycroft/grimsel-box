@@ -124,7 +124,7 @@ pub enum FsAccess {
 }
 
 /// The exact filesystem operation a PEP is attempting — and the action it authorizes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FsOperation {
     /// Open to read file content.

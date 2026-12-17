@@ -727,6 +727,9 @@ mod tests {
             io::ErrorKind::TimedOut
         );
         sender.write_all(&frame[..40]).unwrap();
+        // Shut down the write half before dropping so EOF reaches `receiver` even if a sibling
+        // test forks briefly before closing inherited descriptors.
+        let _ = sender.shutdown(std::net::Shutdown::Write);
         drop(sender);
         assert_eq!(
             receive_forwarded(&mut receiver).err().unwrap().kind(),

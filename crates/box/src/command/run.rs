@@ -8,6 +8,8 @@ use std::sync::Arc;
 use policy::{Policy, PolicyEngine, ToolGrammars};
 
 use crate::error::{BoxError, ConfigError, DaemonError};
+#[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
+use crate::record::config::NativeFilesystemMode;
 use crate::record::config::process::ProcessSpec;
 use crate::record::config::{
     AuthoritySource, ConfigureRequest, Record, RunContract, trailing_arguments,
@@ -145,32 +147,42 @@ fn write_credential_stores(
 #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
 pub(crate) struct NativeSetup {
     contract: Option<RunContract>,
-    prepared_native: bool,
+    /// The native mode prepared before capabilities were dropped, or `None` for an opt-out.
+    prepared_mode: Option<NativeFilesystemMode>,
     guard: std::io::Result<Option<Arc<crate::run::native_enforcement::EntryGuard>>>,
 }
 
 #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
 impl NativeSetup {
-    fn guard_for(
+    /// The monitor mode for the run's final `selected` mode; `full` never becomes `read-write`.
+    fn mode_for(
         self,
-        selected: bool,
-    ) -> Result<Option<Arc<crate::run::native_enforcement::EntryGuard>>, BoxError> {
-        if !selected {
+        selected: Option<NativeFilesystemMode>,
+    ) -> Result<Option<crate::run::native_enforcement::NativeMode>, BoxError> {
+        use crate::run::native_enforcement::NativeMode;
+        let Some(selected) = selected else {
             return Ok(None);
+        };
+        match (selected, self.prepared_mode) {
+            (_, None) | (NativeFilesystemMode::Full, Some(NativeFilesystemMode::ReadWrite)) => {
+                Err(crate::error::SuperviseError::NativeSelectionChanged.into())
+            }
+            // The broker alone needs no loader capability, and preparation dropped them all.
+            (NativeFilesystemMode::ReadWrite, Some(_)) => Ok(Some(NativeMode::ReadWrite)),
+            (NativeFilesystemMode::Full, Some(NativeFilesystemMode::Full)) => {
+                Ok(Some(NativeMode::Full(
+                    self.guard
+                        .map_err(|source| crate::error::SuperviseError::Native {
+                            reason: format!("native filesystem setup failed: {source}"),
+                        })?
+                        .ok_or_else(|| crate::error::SuperviseError::Native {
+                            reason: "native filesystem interception requires CAP_BPF and \
+                                     CAP_PERFMON"
+                                .to_string(),
+                        })?,
+                )))
+            }
         }
-        if !self.prepared_native {
-            return Err(crate::error::SuperviseError::NativeSelectionChanged.into());
-        }
-        Ok(Some(
-            self.guard
-                .map_err(|source| crate::error::SuperviseError::Native {
-                    reason: format!("native filesystem setup failed: {source}"),
-                })?
-                .ok_or_else(|| crate::error::SuperviseError::Native {
-                    reason: "native filesystem interception requires CAP_BPF and CAP_PERFMON"
-                        .to_string(),
-                })?,
-        ))
     }
 }
 
@@ -182,12 +194,15 @@ pub(super) fn prepare_native(config: &Path, has_callback: bool) -> Result<Native
         Some(read_contract(config)?)
     };
     // A callback may create or repair the configuration. Keep errors deferred until it runs,
-    // and read the authoritative contract afterward. A known opt-out needs no BPF programs.
-    let enabled = match &contract {
-        Some(contract) => contract.uses_native_filesystem(),
-        None => RunContract::native_selection(config).unwrap_or(true),
+    // and read the authoritative contract afterward. A known opt-out needs no BPF programs,
+    // and `read-write` loads none: only `full` asks for the entry guard.
+    let mode = match &contract {
+        Some(contract) => contract.native_filesystem_mode(),
+        None => RunContract::native_selection(config).unwrap_or(Some(NativeFilesystemMode::Full)),
     };
-    let guard = crate::run::native_enforcement::EntryGuard::prepare(enabled);
+    let guard = crate::run::native_enforcement::EntryGuard::prepare(
+        mode == Some(NativeFilesystemMode::Full),
+    );
     if guard.is_err() {
         crate::run::native_enforcement::EntryGuard::prepare(false).map_err(|source| {
             crate::error::SuperviseError::Native {
@@ -197,7 +212,7 @@ pub(super) fn prepare_native(config: &Path, has_callback: bool) -> Result<Native
     }
     Ok(NativeSetup {
         contract,
-        prepared_native: enabled,
+        prepared_mode: mode,
         guard,
     })
 }
@@ -400,14 +415,14 @@ pub(crate) async fn execute(
     native_setup: NativeSetup,
 ) -> Result<ExitCode, BoxError> {
     #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
-    let ((locked, secrets), entry_guard) = {
+    let ((locked, secrets), native_mode) = {
         let mut native_setup = native_setup;
         let contract = match native_setup.contract.take() {
             Some(contract) => contract,
             None => read_contract(config)?,
         };
-        let guard = native_setup.guard_for(contract.uses_native_filesystem())?;
-        (prepare_contract(contract, config, argv, box_id)?, guard)
+        let mode = native_setup.mode_for(contract.native_filesystem_mode())?;
+        (prepare_contract(contract, config, argv, box_id)?, mode)
     };
     #[cfg(not(all(target_os = "linux", feature = "native-filesystem-policy")))]
     let (locked, secrets) = prepare(config, argv, box_id)?;
@@ -434,7 +449,7 @@ pub(crate) async fn execute(
         terminal,
         signals,
         #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
-        entry_guard,
+        native_mode,
     )
     .await;
 
@@ -474,8 +489,8 @@ async fn hosted(
     policy_decisions: Option<crate::PolicyDecisionSender>,
     terminal: Option<std::fs::File>,
     signals: Option<crate::run::contain::supervise::Signals>,
-    #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))] entry_guard: Option<
-        std::sync::Arc<crate::run::native_enforcement::EntryGuard>,
+    #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))] native_mode: Option<
+        crate::run::native_enforcement::NativeMode,
     >,
 ) -> Result<ExitCode, BoxError> {
     let identity = locked.policy_identity;
@@ -572,7 +587,7 @@ async fn hosted(
         &locked.workspace,
         &home,
         #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
-        entry_guard,
+        native_mode,
     )?;
     let site = Site {
         attachment: hosted.attachment(),
@@ -1266,7 +1281,7 @@ mod tests {
                 let setup = prepare_native(&config, true).expect("prepare the callback run");
 
                 assert!(
-                    !setup.prepared_native,
+                    setup.prepared_mode.is_none(),
                     "an existing opt-out must not request native guard preparation"
                 );
                 assert!(
@@ -1316,14 +1331,14 @@ mod tests {
         fn native_guard_setup_failure_keeps_host_diagnostic() {
             let setup = NativeSetup {
                 contract: None,
-                prepared_native: true,
+                prepared_mode: Some(NativeFilesystemMode::Full),
                 guard: Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "loader denied",
                 )),
             };
             let error = setup
-                .guard_for(true)
+                .mode_for(Some(NativeFilesystemMode::Full))
                 .err()
                 .expect("a native loader failure refuses startup");
             assert_eq!(error.code(), ::diagnostics::Code::B0108.into());
@@ -1339,10 +1354,10 @@ mod tests {
                 for selected in [false, true] {
                     let setup = NativeSetup {
                         contract: None,
-                        prepared_native,
+                        prepared_mode: prepared_native.then_some(NativeFilesystemMode::Full),
                         guard: Ok(None),
                     };
-                    let result = setup.guard_for(selected);
+                    let result = setup.mode_for(selected.then_some(NativeFilesystemMode::Full));
                     if !selected {
                         assert!(
                             matches!(result, Ok(None)),
@@ -1371,6 +1386,89 @@ mod tests {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn full_mode_never_falls_back_to_read_write_when_the_guard_is_missing() {
+            for guard in [
+                Ok(None),
+                Err(std::io::Error::other("BPF LSM is not active")),
+            ] {
+                let failed = guard.is_err();
+                let setup = NativeSetup {
+                    contract: None,
+                    prepared_mode: Some(NativeFilesystemMode::Full),
+                    guard,
+                };
+                let error = setup
+                    .mode_for(Some(NativeFilesystemMode::Full))
+                    .err()
+                    .expect("full mode without a loaded guard must refuse startup");
+                assert_eq!(error.code(), ::diagnostics::Code::B0108.into());
+                assert_eq!(
+                    error.to_string().contains("BPF LSM is not active"),
+                    failed,
+                    "{error}"
+                );
+            }
+        }
+
+        #[test]
+        fn read_write_mode_needs_no_guard_and_refuses_a_late_full_selection() {
+            for prepared in [NativeFilesystemMode::ReadWrite, NativeFilesystemMode::Full] {
+                let setup = NativeSetup {
+                    contract: None,
+                    prepared_mode: Some(prepared),
+                    guard: Ok(None),
+                };
+                assert!(matches!(
+                    setup.mode_for(Some(NativeFilesystemMode::ReadWrite)),
+                    Ok(Some(crate::run::native_enforcement::NativeMode::ReadWrite))
+                ));
+            }
+            let setup = NativeSetup {
+                contract: None,
+                prepared_mode: Some(NativeFilesystemMode::ReadWrite),
+                guard: Ok(None),
+            };
+            let error = setup
+                .mode_for(Some(NativeFilesystemMode::Full))
+                .err()
+                .expect("a read-write preparation cannot serve a full run");
+            assert_eq!(error.code(), ::diagnostics::Code::B0112.into());
+            let setup = NativeSetup {
+                contract: None,
+                prepared_mode: None,
+                guard: Ok(None),
+            };
+            assert_eq!(
+                setup
+                    .mode_for(Some(NativeFilesystemMode::ReadWrite))
+                    .err()
+                    .expect("late read-write activation refuses")
+                    .code(),
+                ::diagnostics::Code::B0112.into()
+            );
+        }
+
+        #[test]
+        fn read_write_preparation_loads_no_guard() {
+            let root = tempfile::tempdir().expect("configuration directory");
+            let config = root.path().join("box.toml");
+            std::fs::write(
+                &config,
+                format!(
+                    "name = \"native-read-write\"\nbox_dir = {}\n\
+                     [experimental-features]\nnative-filesystem-policy = true\n\
+                     native-filesystem-mode = \"read-write\"\n\
+                     [agent]\ncommand = [\"/usr/bin/true\"]\n",
+                    toml::Value::String(root.path().join("state").display().to_string())
+                ),
+            )
+            .expect("write the read-write configuration");
+            let setup = prepare_native(&config, true).expect("prepare the callback run");
+            assert_eq!(setup.prepared_mode, Some(NativeFilesystemMode::ReadWrite));
+            assert!(matches!(setup.guard, Ok(None)), "read-write loads no guard");
         }
     }
 }

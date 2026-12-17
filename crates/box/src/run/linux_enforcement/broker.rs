@@ -15,6 +15,132 @@ use std::path::{Path, PathBuf};
 #[error("{0}")]
 struct BoxLookupError(io::Error);
 
+/// A policy check failed for a reason other than a rule, after the broker answered `EACCES`.
+#[derive(Debug, thiserror::Error)]
+#[error("native policy history failed")]
+pub(super) struct PolicyHistoryFailed;
+
+/// How an entry request that deletes or renames executes its effect.
+#[derive(Clone, Copy)]
+pub(super) enum EntryExecution<'a> {
+    /// The BPF LSM entry guard binds the effect to the approved identities.
+    Guarded(&'a super::guard::Worker),
+    /// No entry guard: only private `/tmp` entries change, serialized by this lock.
+    ReadWritePrivateTmp(&'a std::sync::Mutex<()>),
+}
+
+/// Treat an outcome the history keeps for replay as recorded; any other failure stays fatal.
+fn kept(result: std::result::Result<(), policy::PolicyError>) -> Result<()> {
+    match result {
+        Ok(()) | Err(policy::PolicyError::OutcomeKept(_)) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The most read-only runtime decisions one monitor reuses before it starts over.
+const RO_RUNTIME_CACHE_CAPACITY: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    generation: u64,
+    policy_hash: String,
+    device: u64,
+    inode: u64,
+    operation: FsOperation,
+    path: String,
+}
+
+#[derive(Default)]
+struct CacheEntries {
+    epoch: Option<(u64, String)>,
+    decisions: std::collections::HashMap<CacheKey, policy::Decision>,
+}
+
+/// Allowed read-only runtime decisions the remote authority marked reusable.
+///
+/// Each entry belongs to one `(generation, policy_hash)` epoch; a new epoch, a newer remote
+/// generation, or a full cache empties it.
+#[derive(Default)]
+pub(super) struct RoRuntimeCache(std::sync::Mutex<CacheEntries>);
+
+impl RoRuntimeCache {
+    /// The cached decision for this object, or `None` after emptying a stale epoch.
+    fn lookup(
+        &self,
+        current_generation: Option<u64>,
+        identity: (u64, u64),
+        operation: FsOperation,
+        path: &str,
+    ) -> Option<policy::Decision> {
+        let mut entries = self.0.lock().ok()?;
+        let (generation, policy_hash) = entries.epoch.clone()?;
+        if current_generation != Some(generation) {
+            entries.epoch = None;
+            entries.decisions.clear();
+            return None;
+        }
+        entries
+            .decisions
+            .get(&CacheKey {
+                generation,
+                policy_hash,
+                device: identity.0,
+                inode: identity.1,
+                operation,
+                path: path.to_string(),
+            })
+            .cloned()
+    }
+
+    /// Keep `decision` under the epoch `grant` names, ignoring any grant behind the current epoch.
+    fn insert(
+        &self,
+        current_generation: Option<u64>,
+        grant: &policy::RuntimeCacheGrant,
+        identity: (u64, u64),
+        operation: FsOperation,
+        path: &str,
+        decision: policy::Decision,
+    ) {
+        if current_generation.is_some_and(|current| grant.generation < current) {
+            return;
+        }
+        let Ok(mut entries) = self.0.lock() else {
+            return;
+        };
+        if entries
+            .epoch
+            .as_ref()
+            .is_some_and(|(existing, _)| grant.generation < *existing)
+        {
+            return;
+        }
+        let epoch = (grant.generation, grant.policy_hash.clone());
+        if entries.epoch.as_ref() != Some(&epoch)
+            || entries.decisions.len() >= RO_RUNTIME_CACHE_CAPACITY
+        {
+            entries.decisions.clear();
+            entries.epoch = Some(epoch);
+        }
+        entries.decisions.insert(
+            CacheKey {
+                generation: grant.generation,
+                policy_hash: grant.policy_hash.clone(),
+                device: identity.0,
+                inode: identity.1,
+                operation,
+                path: path.to_string(),
+            },
+            decision,
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.lock().map_or(0, |entries| entries.decisions.len())
+    }
+}
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const RESOLVE_NO_MAGICLINKS: u64 = 2;
 const RESOLVE_NO_SYMLINKS: u64 = 4;
@@ -291,7 +417,7 @@ fn record(
         if matches!(result, FsResult::DescriptorIssued | FsResult::Completed) {
             super::fault::at("outcome")?;
         }
-        engine.record(
+        kept(engine.record(
             governed,
             &Principal::agent(),
             request_id,
@@ -300,7 +426,7 @@ fn record(
                 operation: *operation,
                 result,
             },
-        )?;
+        ))?;
     }
     Ok(())
 }
@@ -313,6 +439,41 @@ pub(super) fn file_request(
     request: &notify::Request,
     governed: &GovernedBox,
     recorder: &DecisionRecorder,
+) -> Result<Value> {
+    file_request_cached(
+        resolver, engine, root, listener, request, governed, recorder, None,
+    )
+}
+
+/// The cacheable identity of a plain read-only open of a regular file or directory.
+fn cacheable_read(
+    truncate: bool,
+    flags: i32,
+    operations: &[FsOperation],
+    identity: &libc::stat,
+) -> Option<(u64, u64)> {
+    let kind = identity.st_mode & libc::S_IFMT;
+    let plain = !truncate
+        && flags & libc::O_ACCMODE == libc::O_RDONLY
+        && flags & (libc::O_PATH | libc::O_TRUNC | libc::O_APPEND | libc::O_CREAT) == 0
+        && matches!(
+            operations,
+            [FsOperation::ReadContent | FsOperation::Enumerate]
+        )
+        && matches!(kind, libc::S_IFREG | libc::S_IFDIR);
+    plain.then_some((identity.st_dev, identity.st_ino))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn file_request_cached(
+    resolver: &PathResolver,
+    engine: &PolicyEngine,
+    root: i32,
+    listener: i32,
+    request: &notify::Request,
+    governed: &GovernedBox,
+    recorder: &DecisionRecorder,
+    cache: Option<&RoRuntimeCache>,
 ) -> Result<Value> {
     notify::valid(listener, request.id)?;
     let truncate = request.data.number == libc::SYS_truncate as i32;
@@ -460,17 +621,65 @@ pub(super) fn file_request(
     };
     let mut decisions = Vec::new();
     let mut permitted = Vec::new();
-    for operation in &operations {
+    // Only a plain read-only open of a regular file or directory can reuse a decision.
+    let cache_identity = match cache {
+        Some(_) => {
+            // SAFETY: Zero is a valid initial representation of this integer-only C output structure.
+            let mut identity = unsafe { std::mem::zeroed::<libc::stat>() };
+            // SAFETY: The descriptor is borrowed from a live owner and the output structure is writable.
+            notify::checked(unsafe { libc::fstat(pinned.as_raw_fd(), &mut identity) })?;
+            cacheable_read(truncate, flags, &operations, &identity)
+        }
+        None => None,
+    };
+    let reported = approved.reported().to_string();
+    let mut reusable: Option<(policy::RuntimeCacheGrant, policy::Decision)> = None;
+    let cached = match (cache, cache_identity) {
+        (Some(cache), Some(identity)) => cache.lookup(
+            engine.remote_policy_generation(),
+            identity,
+            operations[0],
+            &reported,
+        ),
+        _ => None,
+    };
+    let hit = cached.is_some();
+    if let Some(decision) = cached {
+        // The authority marked this object's read reusable in this policy epoch: no new
+        // decision or history record, only local telemetry of the reused verdict.
+        decisions.push(json!({
+            "operation": format!("{:?}", operations[0]),
+            "allow": decision.is_allow(),
+            "decision": format!("{decision:?}"),
+            "resource": decision.resource(),
+            "cached": true,
+        }));
+        audit.pending.push((operations[0], decision));
+    }
+    for operation in operations.iter().filter(|_| !hit) {
         super::fault::at("request")?;
         notify::valid(listener, request.id)?;
-        let (decision, request_id) = engine.decide(
-            governed,
-            &Principal::agent(),
-            &Request::Fs {
-                path: &approved,
-                operation: *operation,
-            },
-        );
+        let (decision, request_id, grant) = if cache_identity.is_some() {
+            engine.decide_with_cache_grant(
+                governed,
+                &Principal::agent(),
+                &Request::Fs {
+                    path: &approved,
+                    operation: *operation,
+                },
+            )
+        } else {
+            let (decision, request_id) = engine.decide(
+                governed,
+                &Principal::agent(),
+                &Request::Fs {
+                    path: &approved,
+                    operation: *operation,
+                },
+            );
+            (decision, request_id, None)
+        };
+        reusable = grant.map(|grant| (grant, decision.clone()));
         audit.pending.push((*operation, decision.clone()));
         if matches!(
             decision,
@@ -480,7 +689,7 @@ pub(super) fn file_request(
             }
         ) {
             notify::reply(listener, request.id, libc::EACCES)?;
-            return Err("native policy history failed".into());
+            return Err(PolicyHistoryFailed.into());
         }
         decisions.push(json!({
             "operation": format!("{operation:?}"),
@@ -543,6 +752,20 @@ pub(super) fn file_request(
                     json!({"decisions":decisions, "outcome": if errno.is_some() { "failed" } else { "completed" }, "broker_errno":errno}),
                 );
             }
+            // Publish a server-signed runtime grant before waking the workload so its next open
+            // sees the entry on any worker instead of racing ahead of the outcome record.
+            if let (Some(cache), Some(identity), Some((grant, decision))) =
+                (cache, cache_identity, reusable)
+            {
+                cache.insert(
+                    engine.remote_policy_generation(),
+                    &grant,
+                    identity,
+                    operations[0],
+                    &reported,
+                    decision,
+                );
+            }
             match notify::inject(
                 listener,
                 request.id,
@@ -559,7 +782,7 @@ pub(super) fn file_request(
                         FsResult::DescriptorIssued,
                     )?;
                     Ok(
-                        json!({"decisions": decisions, "outcome": "descriptor_issued", "fd": descriptor}),
+                        json!({"decisions": decisions, "outcome": "descriptor_issued", "fd": descriptor, "cached": hit}),
                     )
                 }
                 Err(error) => {
@@ -584,6 +807,8 @@ struct Entry {
     leaf: CString,
     exists: bool,
     object: Option<OwnedFd>,
+    /// Whether the parent lies on the sandbox's private `/tmp` mount.
+    private: bool,
 }
 
 fn entry_identity(
@@ -691,6 +916,7 @@ fn entry(
         leaf,
         exists: object.is_some(),
         object,
+        private,
     })
 }
 
@@ -765,11 +991,22 @@ impl Entry {
             _ => Err(io::Error::from_raw_os_error(libc::EACCES)),
         }
     }
+
+    /// Whether this entry and its object, if any, both lie on the private `/tmp` mount.
+    fn in_private_tmp(&self, root: i32) -> io::Result<bool> {
+        if !self.private {
+            return Ok(false);
+        }
+        match &self.object {
+            Some(object) => private_temporary_file(root, self.path.as_path(), object),
+            None => Ok(true),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn entry_request(
-    guard: &super::guard::Worker,
+    execution: EntryExecution<'_>,
     resolver: &PathResolver,
     engine: &policy::PolicyEngine,
     root: i32,
@@ -783,6 +1020,8 @@ pub(super) fn entry_request(
     let symlink = number == libc::SYS_symlinkat;
     let mkdir = number == libc::SYS_mkdirat;
     let rmdir = number == libc::SYS_unlinkat && request.data.args[2] == libc::AT_REMOVEDIR as u64;
+    let no_replace =
+        number == libc::SYS_renameat2 && request.data.args[4] == libc::RENAME_NOREPLACE as u64;
     let bytes = notify::read_path(request, if symlink { 2 } else { 1 })?;
     let link_target = if symlink {
         Some(CString::new(notify::read_path(request, 0)?)?)
@@ -816,7 +1055,7 @@ pub(super) fn entry_request(
                 || request.data.args[3] & !0o777 != 0)
             || number == libc::SYS_unlinkat && request.data.args[2] != 0 && !rmdir
             || mkdir && request.data.args[2] & !0o777 != 0
-            || number == libc::SYS_renameat2 && request.data.args[4] != 0
+            || number == libc::SYS_renameat2 && request.data.args[4] != 0 && !no_replace
         {
             return Err("unsupported entry flags or mode".into());
         }
@@ -885,6 +1124,30 @@ pub(super) fn entry_request(
             resolver, engine, root, listener, request, governed, recorder,
         );
     }
+    let replaces_entries = rename || number == libc::SYS_unlinkat;
+    if replaces_entries && matches!(execution, EntryExecution::ReadWritePrivateTmp(_)) {
+        // Without the entry guard only the sandbox's private /tmp, which no host process can
+        // reach, keeps an approved identity stable; host-backed entries are refused outright,
+        // before and regardless of policy or log-only mode.
+        let private = source.in_private_tmp(root)?
+            && match destination.as_ref() {
+                Some(destination) => destination.in_private_tmp(root)?,
+                None => true,
+            };
+        if !private {
+            let reason = "read-write native mode deletes and renames only inside the private /tmp";
+            audit.refused(reason);
+            notify::reply(listener, request.id, libc::EACCES)?;
+            return Ok(json!({"refusal":reason, "decisions":[], "broker_errno":libc::EACCES}));
+        }
+    }
+    if no_replace && destination.as_ref().is_some_and(|entry| entry.exists) {
+        audit.refused("RENAME_NOREPLACE destination already exists");
+        notify::reply(listener, request.id, libc::EEXIST)?;
+        return Ok(
+            json!({"refusal":"rename destination already exists", "decisions":[], "broker_errno":libc::EEXIST}),
+        );
+    }
     let principal = Principal::agent();
     let mut decisions = Vec::new();
     let mut permitted: Vec<(&ApprovedPath, FsOperation, policy::RequestId)> = Vec::new();
@@ -928,7 +1191,7 @@ pub(super) fn entry_request(
                     }
                 ) {
                     notify::reply(listener, request.id, libc::EACCES)?;
-                    return Err("native policy history failed".into());
+                    return Err(PolicyHistoryFailed.into());
                 }
                 audit.refused("a required policy check denied the operation");
                 // No filesystem effect ran. Earlier checks remain request-only.
@@ -983,7 +1246,7 @@ pub(super) fn entry_request(
                     engine.discard_in_flight_request(request_id);
                 }
                 notify::reply(listener, request.id, libc::EACCES)?;
-                return Err("native policy history failed".into());
+                return Err(PolicyHistoryFailed.into());
             }
             decisions.push(json!({
                 "path": destination.path.as_path(),
@@ -1049,7 +1312,7 @@ pub(super) fn entry_request(
                     engine.discard_in_flight_request(request_id);
                 }
                 notify::reply(listener, request.id, libc::EACCES)?;
-                return Err("native policy history failed".into());
+                return Err(PolicyHistoryFailed.into());
             }
             decisions.push(
                 json!({"path":path.as_path(), "operation":format!("{operation:?}"),
@@ -1070,13 +1333,23 @@ pub(super) fn entry_request(
         }
     }
     super::fault::at("entry-checked")?;
+    // Read-write mode serializes private /tmp deletes and renames from verification through
+    // their effect, so no other mediated change can replace a verified entry in between.
+    let private_tmp = match execution {
+        EntryExecution::ReadWritePrivateTmp(lock) if replaces_entries => Some(
+            lock.lock()
+                .map_err(|error| io::Error::other(error.to_string()))?,
+        ),
+        _ => None,
+    };
     let verified = source
         .verify()
         .and_then(|()| destination.as_ref().map_or(Ok(()), Entry::verify));
     if let Err(error) = verified {
+        drop(private_tmp);
         audit.refused(&error);
         for (path, operation, request_id) in permitted {
-            engine.record(
+            kept(engine.record(
                 governed,
                 &principal,
                 &request_id,
@@ -1085,7 +1358,7 @@ pub(super) fn entry_request(
                     operation,
                     result: FsResult::Failed,
                 },
-            )?;
+            ))?;
         }
         notify::reply(listener, request.id, libc::EACCES)?;
         return Ok(
@@ -1131,18 +1404,24 @@ pub(super) fn entry_request(
                 source.parent.as_raw_fd(),
                 source.leaf.as_ptr(),
             )),
-            libc::SYS_unlinkat => guard.effect(
-                &source.parent,
-                source.object.as_ref().ok_or("unlink identity absent")?,
-                None,
-                || {
+            libc::SYS_unlinkat => {
+                let remove = || {
                     notify::checked(libc::unlinkat(
                         source.parent.as_raw_fd(),
                         source.leaf.as_ptr(),
                         if rmdir { libc::AT_REMOVEDIR } else { 0 },
                     ))
-                },
-            ),
+                };
+                match execution {
+                    EntryExecution::Guarded(guard) => guard.effect(
+                        &source.parent,
+                        source.object.as_ref().ok_or("unlink identity absent")?,
+                        None,
+                        remove,
+                    ),
+                    EntryExecution::ReadWritePrivateTmp(_) => remove(),
+                }
+            }
             _ => {
                 let destination = destination.as_ref().ok_or("rename destination absent")?;
                 let flags = if destination.exists {
@@ -1150,24 +1429,29 @@ pub(super) fn entry_request(
                 } else {
                     libc::RENAME_NOREPLACE
                 };
-                guard.effect(
-                    &source.parent,
-                    source.object.as_ref().ok_or("rename identity absent")?,
-                    Some((&destination.parent, destination.object.as_ref())),
-                    || {
-                        notify::checked(libc::syscall(
-                            libc::SYS_renameat2,
-                            source.parent.as_raw_fd(),
-                            source.leaf.as_ptr(),
-                            destination.parent.as_raw_fd(),
-                            destination.leaf.as_ptr(),
-                            flags,
-                        ) as i32)
-                    },
-                )
+                let move_entry = || {
+                    notify::checked(libc::syscall(
+                        libc::SYS_renameat2,
+                        source.parent.as_raw_fd(),
+                        source.leaf.as_ptr(),
+                        destination.parent.as_raw_fd(),
+                        destination.leaf.as_ptr(),
+                        flags,
+                    ) as i32)
+                };
+                match execution {
+                    EntryExecution::Guarded(guard) => guard.effect(
+                        &source.parent,
+                        source.object.as_ref().ok_or("rename identity absent")?,
+                        Some((&destination.parent, destination.object.as_ref())),
+                        move_entry,
+                    ),
+                    EntryExecution::ReadWritePrivateTmp(_) => move_entry(),
+                }
             }
         }
     };
+    drop(private_tmp);
     let error = effect.as_ref().err();
     let (result, outcome) = if error.is_some() {
         (FsResult::Failed, "failed")
@@ -1187,7 +1471,7 @@ pub(super) fn entry_request(
             request.data.args[2] as i32 & libc::O_CLOEXEC != 0,
         ) {
             for (path, operation, request_id) in &permitted {
-                engine.record(
+                kept(engine.record(
                     governed,
                     &principal,
                     request_id,
@@ -1196,7 +1480,7 @@ pub(super) fn entry_request(
                         operation: *operation,
                         result: FsResult::Indeterminate,
                     },
-                )?;
+                ))?;
             }
             return Err(error.into());
         }
@@ -1215,7 +1499,7 @@ pub(super) fn entry_request(
         if matches!(result, FsResult::DescriptorIssued | FsResult::Completed) {
             super::fault::at("outcome")?;
         }
-        engine.record(
+        kept(engine.record(
             governed,
             &principal,
             &request_id,
@@ -1224,7 +1508,7 @@ pub(super) fn entry_request(
                 operation,
                 result,
             },
-        )?;
+        ))?;
     }
     if number != libc::SYS_openat || error.is_some() {
         audit.allowed = error.is_none();
@@ -1232,7 +1516,9 @@ pub(super) fn entry_request(
             audit.refused(error);
         }
     }
-    guard.check()?;
+    if let EntryExecution::Guarded(guard) = execution {
+        guard.check()?;
+    }
     let errno = error.and_then(io::Error::raw_os_error);
     if number != libc::SYS_openat || error.is_some() {
         notify::reply(listener, request.id, errno.unwrap_or(0))?;
@@ -1371,6 +1657,192 @@ mod path_tests {
         std::fs::rename(&file, fixture.path().join("old")).unwrap();
         std::fs::write(&file, b"replacement").unwrap();
         assert_eq!(bytes(&pinned), b"approved");
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn allowed() -> policy::Decision {
+        let engine = crate::test_support::open_policy(vec![policy::Policy {
+            origin: "cache.dw".into(),
+            text: "permit(principal, action, resource);".into(),
+        }]);
+        let resolver = PathResolver::over([PathBuf::from("/")]).unwrap();
+        let path = resolver
+            .approve_virtual(Path::new("/usr/lib/cached.so"))
+            .unwrap();
+        let (decision, _) = engine.decide(
+            &GovernedBox::assigned("cache-test"),
+            &Principal::agent(),
+            &Request::Fs {
+                path: &path,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+        decision
+    }
+
+    fn grant(generation: u64, policy_hash: &str) -> policy::RuntimeCacheGrant {
+        policy::RuntimeCacheGrant {
+            generation,
+            policy_hash: policy_hash.to_string(),
+        }
+    }
+
+    #[test]
+    fn entries_match_only_their_object_operation_path_and_epoch() {
+        let cache = RoRuntimeCache::default();
+        let decision = allowed();
+        let read = FsOperation::ReadContent;
+        assert!(cache.lookup(Some(1), (1, 2), read, "/usr/lib/a").is_none());
+        cache.insert(
+            Some(1),
+            &grant(1, "h1"),
+            (1, 2),
+            read,
+            "/usr/lib/a",
+            decision.clone(),
+        );
+        assert!(cache.lookup(Some(1), (1, 2), read, "/usr/lib/a").is_some());
+        assert!(cache.lookup(None, (1, 2), read, "/usr/lib/a").is_none());
+        cache.insert(
+            Some(1),
+            &grant(1, "h1"),
+            (1, 2),
+            read,
+            "/usr/lib/a",
+            decision.clone(),
+        );
+        assert!(
+            cache
+                .lookup(Some(1), (1, 2), FsOperation::Enumerate, "/usr/lib/a")
+                .is_none()
+        );
+        assert!(cache.lookup(Some(1), (1, 3), read, "/usr/lib/a").is_none());
+        assert!(cache.lookup(Some(1), (1, 2), read, "/usr/lib/b").is_none());
+        // A newer remote generation empties the stale epoch.
+        assert!(cache.lookup(Some(2), (1, 2), read, "/usr/lib/a").is_none());
+        assert_eq!(cache.len(), 0);
+        // A grant for another epoch replaces every entry of the previous one.
+        cache.insert(
+            Some(2),
+            &grant(2, "h2"),
+            (1, 2),
+            read,
+            "/usr/lib/a",
+            decision.clone(),
+        );
+        cache.insert(
+            Some(3),
+            &grant(3, "h3"),
+            (4, 5),
+            read,
+            "/usr/lib/c",
+            decision.clone(),
+        );
+        // A late response from an older generation must not replace or evict the current epoch.
+        cache.insert(
+            Some(3),
+            &grant(2, "h2"),
+            (9, 9),
+            read,
+            "/usr/lib/stale",
+            decision.clone(),
+        );
+        assert_eq!(cache.len(), 1);
+        assert!(cache.lookup(Some(3), (1, 2), read, "/usr/lib/a").is_none());
+        assert!(
+            cache
+                .lookup(Some(3), (9, 9), read, "/usr/lib/stale")
+                .is_none()
+        );
+        assert!(cache.lookup(Some(3), (4, 5), read, "/usr/lib/c").is_some());
+    }
+
+    #[test]
+    fn a_full_cache_starts_over_instead_of_growing() {
+        let cache = RoRuntimeCache::default();
+        let decision = allowed();
+        let epoch = grant(1, "h");
+        for inode in 0..RO_RUNTIME_CACHE_CAPACITY as u64 {
+            cache.insert(
+                Some(1),
+                &epoch,
+                (1, inode),
+                FsOperation::ReadContent,
+                "/usr/lib/x",
+                decision.clone(),
+            );
+        }
+        assert_eq!(cache.len(), RO_RUNTIME_CACHE_CAPACITY);
+        cache.insert(
+            Some(1),
+            &epoch,
+            (2, 0),
+            FsOperation::ReadContent,
+            "/usr/lib/y",
+            decision,
+        );
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn only_plain_read_only_opens_of_files_and_directories_are_cacheable() {
+        // SAFETY: Zero is a valid representation of this integer-only C structure.
+        let mut file = unsafe { std::mem::zeroed::<libc::stat>() };
+        file.st_mode = libc::S_IFREG;
+        file.st_dev = 7;
+        file.st_ino = 9;
+        let read = [FsOperation::ReadContent];
+        assert_eq!(
+            cacheable_read(false, libc::O_RDONLY, &read, &file),
+            Some((7, 9))
+        );
+        assert_eq!(
+            cacheable_read(false, libc::O_RDONLY | libc::O_CLOEXEC, &read, &file),
+            Some((7, 9))
+        );
+        for flags in [
+            libc::O_WRONLY,
+            libc::O_RDWR,
+            libc::O_RDONLY | libc::O_TRUNC,
+            libc::O_RDONLY | libc::O_APPEND,
+            libc::O_RDONLY | libc::O_CREAT,
+            libc::O_PATH,
+        ] {
+            assert_eq!(
+                cacheable_read(false, flags, &read, &file),
+                None,
+                "{flags:o}"
+            );
+        }
+        assert_eq!(cacheable_read(true, libc::O_RDONLY, &read, &file), None);
+        assert_eq!(
+            cacheable_read(
+                false,
+                libc::O_RDWR,
+                &[FsOperation::ReadContent, FsOperation::WriteContent],
+                &file
+            ),
+            None
+        );
+        let mut directory = file;
+        directory.st_mode = libc::S_IFDIR;
+        assert!(
+            cacheable_read(
+                false,
+                libc::O_RDONLY | libc::O_DIRECTORY,
+                &[FsOperation::Enumerate],
+                &directory
+            )
+            .is_some()
+        );
+        let mut device = file;
+        device.st_mode = libc::S_IFCHR;
+        assert_eq!(cacheable_read(false, libc::O_RDONLY, &read, &device), None);
     }
 }
 

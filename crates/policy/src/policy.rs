@@ -823,6 +823,47 @@ impl PolicyEngine {
         self.decide_request(governed, principal, ActionRequest::Request(request))
     }
 
+    /// Decide like [`PolicyEngine::decide`], also returning the remote authority's read-only
+    /// runtime cache grant for an enforced allow; a local engine never returns a grant.
+    #[must_use]
+    pub fn decide_with_cache_grant(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: &Request<'_>,
+    ) -> (
+        Decision,
+        Option<RequestId>,
+        Option<crate::RuntimeCacheGrant>,
+    ) {
+        let AuthorityBackend::Remote(remote) = &self.authority else {
+            let (decision, request_id) = self.decide(governed, principal, request);
+            return (decision, request_id, None);
+        };
+        let action = ActionRequest::Request(request);
+        let (decision, request_id, grant) = remote.decide_with_grant(request, None, None);
+        let decision = self.conclude(&action.identity(), action.resource(), decision);
+        let grant = grant.filter(|_| {
+            matches!(
+                decision,
+                Decision::Allow {
+                    would_deny: None,
+                    ..
+                }
+            )
+        });
+        (decision, request_id, grant)
+    }
+
+    /// The latest policy generation the remote authority reported, or `None` for a local engine.
+    #[must_use]
+    pub fn remote_policy_generation(&self) -> Option<u64> {
+        match &self.authority {
+            AuthorityBackend::Local(_) => None,
+            AuthorityBackend::Remote(remote) => remote.last_generation(),
+        }
+    }
+
     /// Admit an effect with its confirmed request token or return the refusal.
     #[cfg(any(
         test,

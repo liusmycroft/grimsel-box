@@ -415,11 +415,11 @@ pub(crate) struct RunContract {
 }
 
 impl RunContract {
-    /// Inspect feature selection without creating Box state or accepting a run contract.
+    /// Inspect the native mode selection without creating Box state or accepting a run contract.
     #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
-    pub(crate) fn native_selection(path: &Path) -> Result<bool, BoxError> {
+    pub(crate) fn native_selection(path: &Path) -> Result<Option<NativeFilesystemMode>, BoxError> {
         let (source, text) = AuthoritySource::read(path, "configuration")?;
-        Ok(ConfigFile::parse(&text, source.path())?.uses_native_filesystem())
+        Ok(ConfigFile::parse(&text, source.path())?.native_filesystem_mode())
     }
 
     /// Read the selected configuration and settle the agent's workspace against `invocation`.
@@ -488,7 +488,13 @@ impl RunContract {
 
     #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
     pub(crate) fn uses_native_filesystem(&self) -> bool {
-        self.file.uses_native_filesystem()
+        self.native_filesystem_mode().is_some()
+    }
+
+    /// The native mode any process of this contract runs under, or `None` when none selects it.
+    #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
+    pub(crate) fn native_filesystem_mode(&self) -> Option<NativeFilesystemMode> {
+        self.file.native_filesystem_mode()
     }
 
     pub(crate) fn box_directory(&self) -> &Path {
@@ -895,6 +901,19 @@ const MACH_RECORD_VERSION: u32 = 44;
 /// The record version of a record declaring a remote `[grimsel]` PDP table, so an older build refuses
 /// the box rather than silently ignoring the remote policy authority.
 const GRIMSEL_RECORD_VERSION: u32 = 45;
+/// The record version of a record selecting `native-filesystem-mode = "read-write"`, so an older
+/// build refuses the box rather than resuming it under the full-mode startup contract.
+pub(crate) const NATIVE_FS_MODE_RECORD_VERSION: u32 = 46;
+
+/// Which native filesystem mechanisms one box selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum NativeFilesystemMode {
+    /// The notification broker plus the BPF LSM entry guard for delete and rename.
+    Full,
+    /// The notification broker alone, with delete and rename limited to the private `/tmp`.
+    ReadWrite,
+}
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -902,6 +921,9 @@ const GRIMSEL_RECORD_VERSION: u32 = 45;
 pub(crate) struct ExperimentalFeatures {
     #[serde(default)]
     pub(crate) native_filesystem_policy: bool,
+    /// The native filesystem mode; absent selects `full` while the policy is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native_filesystem_mode: Option<NativeFilesystemMode>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) tool_grammars: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -937,12 +959,32 @@ impl ExperimentalFeatures {
     fn in_record(&self, holds_secret_source_keys: bool) -> Self {
         Self {
             secret_sources: FormerSwitch(holds_secret_source_keys.then_some(true)),
+            // An explicit `full` is the default, so the record stays readable by earlier builds.
+            native_filesystem_mode: self
+                .native_filesystem_mode
+                .filter(|mode| *mode != NativeFilesystemMode::Full),
             ..self.clone()
         }
     }
 
+    /// The effective native mode of a process that selects native policy, or `None` when off.
+    pub(crate) fn native_mode(&self) -> Option<NativeFilesystemMode> {
+        self.native_filesystem_policy.then(|| {
+            self.native_filesystem_mode
+                .unwrap_or(NativeFilesystemMode::Full)
+        })
+    }
+
+    /// The effective native mode of `spec`, whose own selection overrides the box-wide one.
+    pub(crate) fn native_mode_for(&self, spec: &ProcessSpec) -> Option<NativeFilesystemMode> {
+        spec.native_filesystem_policy
+            .unwrap_or(self.native_filesystem_policy)
+            .then(|| self.native_mode().unwrap_or(NativeFilesystemMode::Full))
+    }
+
     fn is_disabled(&self) -> bool {
         !self.native_filesystem_policy
+            && self.native_filesystem_mode.is_none()
             && !self.tool_grammars
             && !self.ingress
             && self.secret_sources.is_absent()
@@ -956,7 +998,34 @@ impl ExperimentalFeatures {
         }
     }
 
+    /// Refuse a mode without the policy, and `read-write` outside Linux ARM64/x86-64.
+    fn validate_mode(&self) -> Result<(), ConfigError> {
+        if self.native_filesystem_mode.is_some() && !self.native_filesystem_policy {
+            return Err(ConfigError::Contract {
+                reason: "`native-filesystem-mode` requires `native-filesystem-policy = true` \
+                         in `[experimental-features]`"
+                    .to_string(),
+            });
+        }
+        if self.native_filesystem_mode == Some(NativeFilesystemMode::ReadWrite)
+            && !cfg!(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64"),
+                feature = "native-filesystem-policy"
+            ))
+        {
+            return Err(ConfigError::Contract {
+                reason: "`native-filesystem-mode = \"read-write\"` requires a Linux \
+                         ARM64/x86-64 build with `native-filesystem-policy`; macOS native \
+                         enforcement supports only `full`"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_mode()?;
         if self.native_filesystem_policy
             && !cfg!(any(
                 all(target_os = "macos", feature = "native-filesystem-policy"),
@@ -995,7 +1064,11 @@ fn record_version<'a>(
     has_grimsel: bool,
 ) -> u32 {
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
-    if has_grimsel {
+    if features.native_filesystem_policy
+        && features.native_filesystem_mode == Some(NativeFilesystemMode::ReadWrite)
+    {
+        NATIVE_FS_MODE_RECORD_VERSION
+    } else if has_grimsel {
         GRIMSEL_RECORD_VERSION
     } else if specs.clone().any(|spec| !spec.mach.is_empty()) {
         MACH_RECORD_VERSION
@@ -1353,6 +1426,7 @@ impl Record {
             SECRET_TYPE_RECORD_VERSION,
             MACH_RECORD_VERSION,
             GRIMSEL_RECORD_VERSION,
+            NATIVE_FS_MODE_RECORD_VERSION,
         ]
         .contains(&stamped.version)
         {
@@ -1380,6 +1454,7 @@ impl Record {
                 found: record.box_id,
             });
         }
+        record.experimental_features.validate_mode()?;
         let expected = record_version(
             &record.box_id,
             record.file_attributes,
@@ -1917,7 +1992,7 @@ struct ConfigFile {
 
 impl ConfigFile {
     #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
-    fn uses_native_filesystem(&self) -> bool {
+    fn native_filesystem_mode(&self) -> Option<NativeFilesystemMode> {
         let contained = crate::record::config::mcp::contained_specs(&self.mcp);
         process::uses_native_filesystem(
             self.agent
@@ -1926,6 +2001,8 @@ impl ConfigFile {
                 .chain(contained.values().map(|server| &server.spec)),
             self.experimental_features.native_filesystem_policy,
         )
+        .then(|| self.experimental_features.native_mode())
+        .flatten()
     }
 
     fn read(path: &Path) -> Result<Self, ConfigError> {
@@ -2483,7 +2560,11 @@ native-filesystem-policy = false
                 // Test selection independently of this platform's activation refusal.
                 toml::from_str::<ConfigFile>(&text).expect("decode the selection fixture")
             };
-            assert_eq!(file.uses_native_filesystem(), expected, "{extra}");
+            assert_eq!(
+                file.native_filesystem_mode(),
+                expected.then_some(NativeFilesystemMode::Full),
+                "{extra}"
+            );
             let contained_mcp = crate::record::config::mcp::contained_specs(&file.mcp);
             let mut normalized = record(file.agent, file.egress);
             normalized.experimental_features = file.experimental_features;
@@ -3880,7 +3961,7 @@ env = {}
     /// A foreign version refuses, and the refusal names BOTH versions.
     #[test]
     fn a_record_from_another_format_is_refused() {
-        for found in [RECORD_VERSION - 1, GRIMSEL_RECORD_VERSION + 1] {
+        for found in [RECORD_VERSION - 1, NATIVE_FS_MODE_RECORD_VERSION + 1] {
             let text = format!("version = {found}\n");
 
             let error = parsed_record(&text).expect_err("a foreign version must be refused");
@@ -6468,5 +6549,218 @@ heartbeat_interval_secs = 15
                 "unexpected error: {error}"
             );
         }
+    }
+
+    /// Read `body` as a contract and build its stored record in a fresh box directory.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        feature = "native-filesystem-policy"
+    ))]
+    fn native_mode_request(body: &str) -> Result<ConfigureRequest, BoxError> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let cfg = dir.path().join("native-mode.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "name = \"native-mode\"\nbox_dir = {:?}\n{body}",
+                dir.path().join("box-state")
+            ),
+        )
+        .expect("write native mode config");
+        let contract = RunContract::read(&cfg, &workspace)?;
+        let (mut root, _lock) =
+            crate::record::layout::BoxRoot::lock_directory(contract.box_directory())?;
+        root.settle_identity(None)?;
+        let request = contract.into_request(&root);
+        drop(dir);
+        request
+    }
+
+    #[test]
+    fn native_filesystem_mode_parses_kebab_case_and_defaults_to_full() {
+        let features: ExperimentalFeatures = toml::from_str(
+            "native-filesystem-policy = true\nnative-filesystem-mode = \"read-write\"\n",
+        )
+        .expect("read-write parses");
+        assert_eq!(
+            features.native_filesystem_mode,
+            Some(NativeFilesystemMode::ReadWrite)
+        );
+        assert_eq!(
+            features.native_mode(),
+            Some(NativeFilesystemMode::ReadWrite)
+        );
+        let features: ExperimentalFeatures =
+            toml::from_str("native-filesystem-policy = true\nnative-filesystem-mode = \"full\"\n")
+                .expect("full parses");
+        assert_eq!(features.native_mode(), Some(NativeFilesystemMode::Full));
+        let features: ExperimentalFeatures =
+            toml::from_str("native-filesystem-policy = true\n").expect("omitted mode parses");
+        assert_eq!(features.native_filesystem_mode, None);
+        assert_eq!(features.native_mode(), Some(NativeFilesystemMode::Full));
+        assert!(
+            toml::from_str::<ExperimentalFeatures>(
+                "native-filesystem-policy = true\nnative-filesystem-mode = \"read_write\"\n"
+            )
+            .is_err(),
+            "only the kebab-case spelling is accepted"
+        );
+        let off: ExperimentalFeatures = toml::from_str("").expect("empty parses");
+        assert_eq!(off.native_mode(), None);
+        let mut spec: ProcessSpec = toml::from_str("command = [\"/bin/true\"]\n").unwrap();
+        let read_write: ExperimentalFeatures = toml::from_str(
+            "native-filesystem-policy = true\nnative-filesystem-mode = \"read-write\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_write.native_mode_for(&spec),
+            Some(NativeFilesystemMode::ReadWrite)
+        );
+        spec.native_filesystem_policy = Some(false);
+        assert_eq!(read_write.native_mode_for(&spec), None);
+    }
+
+    #[test]
+    fn native_filesystem_mode_without_the_policy_is_refused() {
+        for mode in ["full", "read-write"] {
+            for policy in ["", "native-filesystem-policy = false\n"] {
+                let text = format!(
+                    "name = \"mode-alone\"\nbox_dir = \"/var/lib/box\"\n\
+                     [experimental-features]\n{policy}native-filesystem-mode = \"{mode}\"\n"
+                );
+                let error = ConfigFile::parse(&text, Path::new("box.toml"))
+                    .expect_err("a mode without the policy must be refused");
+                assert!(
+                    matches!(error, ConfigError::Contract { .. })
+                        && error.to_string().contains(
+                            "`native-filesystem-mode` requires `native-filesystem-policy = true`"
+                        ),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn read_write_mode_is_refused_outside_linux_native_builds() {
+        let text = "name = \"read-write\"\nbox_dir = \"/var/lib/box\"\n\
+                    [experimental-features]\nnative-filesystem-policy = true\n\
+                    native-filesystem-mode = \"read-write\"\n";
+        let parsed = ConfigFile::parse(text, Path::new("box.toml"));
+        if cfg!(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            feature = "native-filesystem-policy"
+        )) {
+            let file = parsed.expect("Linux native builds accept read-write");
+            assert_eq!(
+                file.experimental_features.native_filesystem_mode,
+                Some(NativeFilesystemMode::ReadWrite)
+            );
+        } else {
+            let error = parsed.expect_err("read-write is Linux-only");
+            assert!(
+                error.to_string().contains("supports only `full`")
+                    || matches!(error, ConfigError::ExperimentalFeatureUnavailable { .. }),
+                "{error}"
+            );
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        feature = "native-filesystem-policy"
+    ))]
+    #[test]
+    fn read_write_mode_stores_record_version_46_and_older_builds_refuse_it() {
+        let request = native_mode_request(
+            "[experimental-features]\nnative-filesystem-policy = true\n\
+             native-filesystem-mode = \"read-write\"\n",
+        )
+        .expect("read-write request");
+        assert_eq!(request.record.version, NATIVE_FS_MODE_RECORD_VERSION);
+        assert_eq!(NATIVE_FS_MODE_RECORD_VERSION, 46);
+        let serialized = request.record.to_toml().expect("serialize record");
+        assert!(
+            serialized.contains("native-filesystem-mode = \"read-write\""),
+            "{serialized}"
+        );
+        let parsed = Record::parse(&serialized, Path::new("record.toml")).expect("parse record");
+        assert_eq!(parsed, request.record);
+        // A record stamped with an earlier version is refused, so no build resumes the box
+        // without honoring its mode.
+        for older in [EXPERIMENTAL_RECORD_VERSION, GRIMSEL_RECORD_VERSION] {
+            let forged = serialized.replacen(
+                &format!("version = {NATIVE_FS_MODE_RECORD_VERSION}"),
+                &format!("version = {older}"),
+                1,
+            );
+            assert!(
+                matches!(
+                    Record::parse(&forged, Path::new("record.toml")),
+                    Err(ConfigError::RecordVersion { found, expected })
+                        if found == older && expected == NATIVE_FS_MODE_RECORD_VERSION
+                ),
+                "version {older} must be refused for a read-write record"
+            );
+        }
+        // An unknown later version stays refused.
+        let future = serialized.replacen(
+            &format!("version = {NATIVE_FS_MODE_RECORD_VERSION}"),
+            "version = 47",
+            1,
+        );
+        assert!(matches!(
+            Record::parse(&future, Path::new("record.toml")),
+            Err(ConfigError::RecordVersion { found: 47, .. })
+        ));
+        // A record holding a mode without the policy is refused on read.
+        let detached = serialized.replacen(
+            "native-filesystem-policy = true",
+            "native-filesystem-policy = false",
+            1,
+        );
+        assert!(
+            Record::parse(&detached, Path::new("record.toml"))
+                .expect_err("a stored mode without the policy is refused")
+                .to_string()
+                .contains("`native-filesystem-mode` requires"),
+        );
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        feature = "native-filesystem-policy"
+    ))]
+    #[test]
+    fn omitted_or_explicit_full_mode_keeps_the_existing_record_version() {
+        let omitted =
+            native_mode_request("[experimental-features]\nnative-filesystem-policy = true\n")
+                .expect("omitted mode request");
+        assert_eq!(omitted.record.version, EXPERIMENTAL_RECORD_VERSION);
+        let explicit = native_mode_request(
+            "[experimental-features]\nnative-filesystem-policy = true\n\
+             native-filesystem-mode = \"full\"\n",
+        )
+        .expect("explicit full request");
+        assert_eq!(explicit.record.version, EXPERIMENTAL_RECORD_VERSION);
+        assert_eq!(
+            explicit.record.experimental_features.native_filesystem_mode,
+            None
+        );
+        let serialized = explicit.record.to_toml().expect("serialize");
+        assert!(
+            !serialized.contains("native-filesystem-mode"),
+            "{serialized}"
+        );
+        assert_eq!(
+            Record::parse(&serialized, Path::new("record.toml")).expect("parse"),
+            explicit.record
+        );
     }
 }

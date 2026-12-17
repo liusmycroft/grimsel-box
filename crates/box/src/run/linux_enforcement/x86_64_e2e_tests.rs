@@ -38,6 +38,26 @@ mod tests {
         CString::new(path.as_os_str().as_bytes()).expect("NUL-free path")
     }
 
+    /// Close every inherited descriptor above stderr except `keep`, so a forked test child that
+    /// never calls `exec` does not hold sibling tests' pipes or sockets open.
+    unsafe fn close_other_fds(keep: RawFd) {
+        if keep > 3 {
+            // SAFETY: scalar-only close_range syscall in a post-fork child.
+            unsafe {
+                libc::syscall(libc::SYS_close_range, 3_u32, (keep - 1) as u32, 0_u32);
+            }
+        }
+        // SAFETY: scalar-only close_range syscall in a post-fork child.
+        unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                (keep.max(2) as u32).saturating_add(1),
+                u32::MAX,
+                0_u32,
+            );
+        }
+    }
+
     fn open_root() -> OwnedFd {
         // SAFETY: literal path is NUL-terminated; O_PATH|O_DIRECTORY takes no mode.
         let fd = notify::checked(unsafe {
@@ -137,6 +157,26 @@ mod tests {
         engine: &PolicyEngine,
         child_fn: impl FnOnce(RawFd) -> i32,
     ) -> DispatchedRun {
+        run_session(home, engine, SessionMode::Guarded, None, child_fn)
+    }
+
+    /// Which entry execution a test session hands the broker.
+    #[derive(Clone, Copy)]
+    enum SessionMode {
+        /// The test guard worker, which runs each guarded effect directly.
+        Guarded,
+        /// The guard-free `read-write` execution with its private `/tmp` lock.
+        ReadWrite,
+    }
+
+    /// [`run_x86_64_seccomp_session`] with a chosen entry execution and runtime cache.
+    fn run_session(
+        home: &Path,
+        engine: &PolicyEngine,
+        mode: SessionMode,
+        cache: Option<&broker::RoRuntimeCache>,
+        child_fn: impl FnOnce(RawFd) -> i32,
+    ) -> DispatchedRun {
         let filter =
             NativeFilesystemNotificationFilter::compile().expect("compile production filter");
         let (child_ctrl, mut parent_ctrl) = UnixStream::pair().expect("control socket pair");
@@ -149,9 +189,6 @@ mod tests {
             .expect("set forwarding read timeout");
 
         let child_ctrl_fd = child_ctrl.as_raw_fd();
-        let parent_ctrl_fd = parent_ctrl.as_raw_fd();
-        let fwd_tx_fd = fwd_tx.as_raw_fd();
-        let fwd_rx_fd = fwd_rx.as_raw_fd();
 
         // SAFETY: the child runs only raw libc syscalls and exits via `_exit` without touching
         // Rust destructors or the allocator.
@@ -159,9 +196,7 @@ mod tests {
         if pid == 0 {
             unsafe {
                 libc::alarm(25);
-                libc::close(parent_ctrl_fd);
-                libc::close(fwd_tx_fd);
-                libc::close(fwd_rx_fd);
+                close_other_fds(child_ctrl_fd);
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     libc::_exit(101);
                 }
@@ -201,6 +236,11 @@ mod tests {
         let governed = GovernedBox::assigned("x86-64-e2e");
         let recorder = DecisionRecorder::discarding();
         let guard = guard::Worker::unguarded_for_test();
+        let private_tmp = Mutex::new(());
+        let execution = match mode {
+            SessionMode::Guarded => broker::EntryExecution::Guarded(&guard),
+            SessionMode::ReadWrite => broker::EntryExecution::ReadWritePrivateTmp(&private_tmp),
+        };
 
         let mut raw_syscalls = Vec::new();
         let mut responses = Vec::new();
@@ -213,13 +253,14 @@ mod tests {
             };
             raw_syscalls.push(request.data.number as libc::c_long);
             let response = dispatch_forwarded_request(
-                &guard,
+                execution,
                 &resolver,
                 engine,
                 &recorder,
                 &governed,
                 root.as_raw_fd(),
                 listener.as_raw_fd(),
+                cache,
                 request,
             )
             .expect("dispatch_forwarded_request must succeed");
@@ -855,6 +896,15 @@ when temporal {
 
     impl RealDogwoodGrimselServer {
         fn start(policy_source: &str) -> Self {
+            Self::start_with(policy_source, &[], None)
+        }
+
+        /// Start a server that marks allowed reads under `cacheable` as read-only runtime
+        /// accesses and moves to the next policy generation when it decides `bump`.
+        fn start_with(policy_source: &str, cacheable: &[&str], bump: Option<&str>) -> Self {
+            let cacheable: Vec<String> = cacheable.iter().map(|p| (*p).to_string()).collect();
+            let bump = bump.map(str::to_string);
+            let generation = Arc::new(std::sync::atomic::AtomicU64::new(1));
             let service = ServiceSchema::defaults();
             let action_schema =
                 policy::compose_action_schema(&[]).expect("compose Box action schema");
@@ -917,7 +967,7 @@ when temporal {
                                 let resp = HeartbeatResponse {
                                     ok: true,
                                     server_ts_ns: ts_ns,
-                                    current_generation: 1,
+                                    current_generation: generation.load(Ordering::SeqCst),
                                 };
                                 (
                                     "200 OK",
@@ -953,6 +1003,17 @@ when temporal {
                                     DogwoodDecision::Allow => DecisionKind::Allow,
                                     DogwoodDecision::Deny => DecisionKind::Deny,
                                 };
+                                let path = match event.field_path(&["input".into(), "path".into()])
+                                {
+                                    Some(dbox_proto::Value::String(path)) => path.clone(),
+                                    _ => String::new(),
+                                };
+                                if bump.as_deref() == Some(path.as_str()) {
+                                    generation.fetch_add(1, Ordering::SeqCst);
+                                }
+                                let ro_runtime_cacheable = decision == DecisionKind::Allow
+                                    && event.action() == "fs:read"
+                                    && cacheable.iter().any(|prefix| path.starts_with(prefix));
                                 decides_bg
                                     .lock()
                                     .expect("decides lock")
@@ -961,13 +1022,13 @@ when temporal {
                                     decision,
                                     ts_ns,
                                     request_id,
-                                    generation: 1,
+                                    generation: generation.load(Ordering::SeqCst),
                                     policy_hash: "e2e-dogwood".to_string(),
                                     determining_policies,
                                     errors,
                                     taint_version: None,
                                     delegation_task_id: None,
-                                    ro_runtime_cacheable: false,
+                                    ro_runtime_cacheable,
                                 };
                                 (
                                     "200 OK",
@@ -1529,6 +1590,787 @@ when { context.input.path == "~/blocked_overwrite_dst.txt" };
                 )
             }),
             "denied Leg 5 overwrite rename must emit no /v1/record events"
+        );
+    }
+
+    /// Evidence of one durable-log scan: `(action, kind, path, operation)` per `fs:*` event.
+    fn durable_fs_events(redb_path: &Path) -> Vec<(String, String, String, String)> {
+        let log = DurableLog::open(redb_path).expect("reopen durable dogwood.redb");
+        let mut events = Vec::new();
+        log.scan_from(0, |_offset, bytes| {
+            let record = DurableRecord::decode(bytes).expect("decode durable record");
+            let json: serde_json::Value =
+                serde_json::from_slice(&record.encode()).expect("JSON record");
+            if let Some(event) = json.get("event")
+                && event["action"]["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("fs:"))
+            {
+                let input = &event["context"]["input"][1];
+                events.push((
+                    event["action"]["id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    event["kind"].as_str().unwrap_or_default().to_string(),
+                    input["path"][1].as_str().unwrap_or_default().to_string(),
+                    input["operation"][1][1]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                ));
+            }
+        })
+        .expect("scan durable log");
+        events
+    }
+
+    #[test]
+    fn x86_64_read_write_mode_serves_files_and_creations_and_refuses_host_entry_changes() {
+        let fixture = tempfile::tempdir().expect("tempdir");
+        let home = std::fs::canonicalize(fixture.path()).expect("canonical home");
+        let redb_path = home.join("dogwood.redb");
+        let public = home.join("public.txt");
+        let protected = home.join("protected.txt");
+        let list_dir = home.join("list_dir");
+        let write_target = home.join("write_target.txt");
+        let create_target = home.join("create_target.txt");
+        let new_dir = home.join("new_dir");
+        let new_link = home.join("new_link");
+        let trunc_target = home.join("trunc_target.txt");
+        let unlink_target = home.join("unlink_target.txt");
+        let rmdir_target = home.join("rmdir_target");
+        let mv_src = home.join("mv_src.txt");
+        let mv_dst = home.join("mv_dst.txt");
+        let kept_dst = home.join("kept_dst.txt");
+        std::fs::write(&public, b"RW_PUBLIC").expect("seed public");
+        std::fs::write(&protected, b"RW_SECRET").expect("seed protected");
+        std::fs::create_dir(&list_dir).expect("seed list_dir");
+        std::fs::write(list_dir.join("entry.txt"), b"entry").expect("seed entry");
+        std::fs::write(&write_target, b"before").expect("seed write_target");
+        std::fs::write(&trunc_target, b"0123456789").expect("seed trunc_target");
+        std::fs::write(&unlink_target, b"keep-me").expect("seed unlink_target");
+        std::fs::create_dir(&rmdir_target).expect("seed rmdir_target");
+        std::fs::write(&mv_src, b"move-source").expect("seed mv_src");
+        std::fs::write(&kept_dst, b"kept-destination").expect("seed kept_dst");
+
+        let engine = PolicyEngine::open(
+            vec![Policy {
+                origin: PathBuf::from("read-write-local.dw"),
+                text: r#"
+permit(principal, action, resource);
+
+@id("deny_protected")
+forbid(principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "~/protected.txt" };
+"#
+                .to_string(),
+            }],
+            &redb_path,
+        )
+        .expect("open local PolicyEngine");
+
+        let c_public = c_path(&public);
+        let c_protected = c_path(&protected);
+        let c_list_dir = c_path(&list_dir);
+        let c_write = c_path(&write_target);
+        let c_create = c_path(&create_target);
+        let c_new_dir = c_path(&new_dir);
+        let c_new_link = c_path(&new_link);
+        let c_link_target = CString::new("public.txt").expect("link target");
+        let c_trunc = c_path(&trunc_target);
+        let c_unlink = c_path(&unlink_target);
+        let c_rmdir = c_path(&rmdir_target);
+        let c_mv_src = c_path(&mv_src);
+        let c_mv_dst = c_path(&mv_dst);
+        let c_kept_dst = c_path(&kept_dst);
+
+        let run = run_session(
+            &home,
+            &engine,
+            SessionMode::ReadWrite,
+            None,
+            |ctrl| unsafe {
+                let mut buf = [0u8; 64];
+                let open = |path: &CString, flags: libc::c_int| {
+                    libc::syscall(
+                        libc::SYS_openat,
+                        libc::AT_FDCWD,
+                        path.as_ptr(),
+                        flags,
+                        0o644,
+                    ) as i32
+                };
+                // 1. Native read of an allowed file.
+                let fd = open(&c_public, libc::O_RDONLY);
+                if fd < 0 || read_fd_into(fd, &mut buf) != 9 || &buf[..9] != b"RW_PUBLIC" {
+                    return 1;
+                }
+                libc::close(fd);
+                // 2. A policy-forbidden read still fails with EACCES.
+                if open(&c_protected, libc::O_RDONLY) != -1 || child_errno() != libc::EACCES {
+                    return 2;
+                }
+                // 3. Directory enumeration.
+                let fd = open(&c_list_dir, libc::O_RDONLY | libc::O_DIRECTORY);
+                if fd < 0 {
+                    return 3;
+                }
+                let mut dents = [0u8; 512];
+                let listed =
+                    libc::syscall(libc::SYS_getdents64, fd, dents.as_mut_ptr(), dents.len());
+                libc::close(fd);
+                if listed <= 0 {
+                    return 4;
+                }
+                // 4. Truncating write.
+                let fd = open(&c_write, libc::O_WRONLY | libc::O_TRUNC);
+                if fd < 0 || !write_all_raw(fd, b"RW_WRITTEN") {
+                    return 5;
+                }
+                libc::close(fd);
+                // 5. Exclusive creation.
+                let fd = open(&c_create, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL);
+                if fd < 0 || !write_all_raw(fd, b"RW_CREATED") {
+                    return 6;
+                }
+                libc::close(fd);
+                // 6. mkdir and symlink.
+                if libc::syscall(libc::SYS_mkdirat, libc::AT_FDCWD, c_new_dir.as_ptr(), 0o755) != 0
+                {
+                    return 7;
+                }
+                if libc::syscall(
+                    libc::SYS_symlinkat,
+                    c_link_target.as_ptr(),
+                    libc::AT_FDCWD,
+                    c_new_link.as_ptr(),
+                ) != 0
+                {
+                    return 8;
+                }
+                // 7. Path truncate.
+                if libc::syscall(libc::SYS_truncate, c_trunc.as_ptr(), 4) != 0 {
+                    return 9;
+                }
+                // 8. Read-write open needs both read and write checks.
+                let fd = open(&c_public, libc::O_RDWR);
+                if fd < 0 {
+                    return 10;
+                }
+                libc::close(fd);
+                // 9. Host-backed deletes and renames are refused without the entry guard.
+                if libc::syscall(libc::SYS_unlinkat, libc::AT_FDCWD, c_unlink.as_ptr(), 0) != -1
+                    || child_errno() != libc::EACCES
+                {
+                    return 11;
+                }
+                if libc::syscall(
+                    libc::SYS_unlinkat,
+                    libc::AT_FDCWD,
+                    c_rmdir.as_ptr(),
+                    libc::AT_REMOVEDIR,
+                ) != -1
+                    || child_errno() != libc::EACCES
+                {
+                    return 12;
+                }
+                if libc::syscall(
+                    libc::SYS_renameat,
+                    libc::AT_FDCWD,
+                    c_mv_src.as_ptr(),
+                    libc::AT_FDCWD,
+                    c_mv_dst.as_ptr(),
+                ) != -1
+                    || child_errno() != libc::EACCES
+                {
+                    return 13;
+                }
+                if libc::syscall(
+                    libc::SYS_renameat2,
+                    libc::AT_FDCWD,
+                    c_mv_src.as_ptr(),
+                    libc::AT_FDCWD,
+                    c_kept_dst.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                ) != -1
+                    || child_errno() != libc::EACCES
+                {
+                    return 14;
+                }
+                if !write_all_raw(ctrl, b"READ_WRITE_CHECKS_OK") {
+                    return 15;
+                }
+                0
+            },
+        );
+
+        assert_eq!(run.child_report, b"READ_WRITE_CHECKS_OK");
+        assert_eq!(run.raw_syscalls.len(), 13, "{:?}", run.raw_syscalls);
+        assert_eq!(std::fs::read(&write_target).unwrap(), b"RW_WRITTEN");
+        assert_eq!(std::fs::read(&create_target).unwrap(), b"RW_CREATED");
+        assert!(new_dir.is_dir());
+        assert_eq!(
+            std::fs::read_link(&new_link).unwrap(),
+            Path::new("public.txt")
+        );
+        assert_eq!(std::fs::read(&trunc_target).unwrap(), b"0123");
+        assert_eq!(std::fs::read(&unlink_target).unwrap(), b"keep-me");
+        assert!(rmdir_target.is_dir());
+        assert_eq!(std::fs::read(&mv_src).unwrap(), b"move-source");
+        assert!(!mv_dst.exists());
+        assert_eq!(std::fs::read(&kept_dst).unwrap(), b"kept-destination");
+
+        let refusals: Vec<_> = run
+            .responses
+            .iter()
+            .flatten()
+            .filter(|event| {
+                event["refusal"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("only inside the private /tmp"))
+            })
+            .collect();
+        assert_eq!(refusals.len(), 4, "{:?}", run.responses);
+        for refusal in refusals {
+            assert_eq!(refusal["broker_errno"], libc::EACCES);
+            assert_eq!(refusal["decisions"], serde_json::json!([]));
+        }
+
+        drop(engine);
+        let events = durable_fs_events(&redb_path);
+        assert!(
+            !events
+                .iter()
+                .any(|(action, _, _, _)| action == "fs:delete" || action == "fs:move"),
+            "host entry changes are refused before any policy request: {events:?}"
+        );
+        let responses = |action: &str, path: &str, operation: &str| {
+            events
+                .iter()
+                .filter(|(a, k, p, o)| {
+                    a == action && k == "response" && p == path && o == operation
+                })
+                .count()
+        };
+        assert_eq!(responses("fs:read", "~/public.txt", "read_content"), 2);
+        assert_eq!(responses("fs:read", "~/protected.txt", "read_content"), 0);
+        assert_eq!(responses("fs:read", "~/list_dir", "enumerate"), 1);
+        assert_eq!(
+            responses("fs:write", "~/write_target.txt", "write_content"),
+            1
+        );
+        assert_eq!(
+            responses("fs:write", "~/create_target.txt", "write_content"),
+            1
+        );
+        assert_eq!(responses("fs:write", "~/new_dir", "create_dir"), 1);
+        assert_eq!(responses("fs:write", "~/new_link", "symlink"), 1);
+        assert_eq!(
+            responses("fs:write", "~/trunc_target.txt", "write_content"),
+            1
+        );
+        assert_eq!(responses("fs:write", "~/public.txt", "write_content"), 1);
+    }
+
+    #[test]
+    fn x86_64_rename_noreplace_moves_to_new_names_and_refuses_existing_ones() {
+        let fixture = tempfile::tempdir().expect("tempdir");
+        let home = std::fs::canonicalize(fixture.path()).expect("canonical home");
+        let source = home.join("source.txt");
+        let fresh = home.join("fresh.txt");
+        let blocker_source = home.join("blocker_source.txt");
+        let existing = home.join("existing.txt");
+        let swapped = home.join("swapped.txt");
+        std::fs::write(&source, b"noreplace-source").unwrap();
+        std::fs::write(&blocker_source, b"blocker-source").unwrap();
+        std::fs::write(&existing, b"existing-destination").unwrap();
+        std::fs::write(&swapped, b"swap-target").unwrap();
+        let engine = PolicyEngine::open(
+            vec![Policy {
+                origin: PathBuf::from("noreplace.dw"),
+                text: "permit(principal, action, resource);".to_string(),
+            }],
+            &home.join("dogwood.redb"),
+        )
+        .expect("open local PolicyEngine");
+        let c_source = c_path(&source);
+        let c_fresh = c_path(&fresh);
+        let c_blocker = c_path(&blocker_source);
+        let c_existing = c_path(&existing);
+        let c_swapped = c_path(&swapped);
+        let rename2 = |from: &CString, to: &CString, flags: libc::c_uint| unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                flags,
+            )
+        };
+        let run = run_session(&home, &engine, SessionMode::Guarded, None, |ctrl| unsafe {
+            if rename2(&c_source, &c_fresh, libc::RENAME_NOREPLACE) != 0 {
+                return 1;
+            }
+            if rename2(&c_blocker, &c_existing, libc::RENAME_NOREPLACE) != -1
+                || child_errno() != libc::EEXIST
+            {
+                return 2;
+            }
+            if rename2(&c_blocker, &c_swapped, libc::RENAME_EXCHANGE) != -1
+                || child_errno() != libc::EACCES
+            {
+                return 3;
+            }
+            if !write_all_raw(ctrl, b"NOREPLACE_OK") {
+                return 4;
+            }
+            0
+        });
+        assert_eq!(run.child_report, b"NOREPLACE_OK");
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"noreplace-source");
+        assert_eq!(std::fs::read(&blocker_source).unwrap(), b"blocker-source");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"existing-destination");
+        assert_eq!(std::fs::read(&swapped).unwrap(), b"swap-target");
+        let responses: Vec<_> = run.responses.iter().flatten().collect();
+        assert_eq!(responses.len(), 3, "{responses:?}");
+        assert_eq!(responses[0]["outcome"], "completed", "{}", responses[0]);
+        assert_eq!(
+            responses[1]["broker_errno"],
+            libc::EEXIST,
+            "{}",
+            responses[1]
+        );
+        assert_eq!(responses[1]["decisions"], serde_json::json!([]));
+        assert_eq!(
+            responses[2]["refusal"], "unsupported entry flags or mode",
+            "{}",
+            responses[2]
+        );
+    }
+
+    #[test]
+    fn x86_64_remote_ro_runtime_cache_skips_repeat_decisions_and_resets_on_generation_change() {
+        let fixture = tempfile::tempdir().expect("tempdir");
+        let home = std::fs::canonicalize(fixture.path()).expect("canonical home");
+        let runtime = home.join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        let library = runtime.join("libruntime.so");
+        let secret = home.join(".env");
+        let bump = home.join("bump.txt");
+        std::fs::write(&library, b"RUNTIME_LIB").unwrap();
+        std::fs::write(&secret, b"SECRET=1").unwrap();
+        std::fs::write(&bump, b"bump").unwrap();
+        let server = RealDogwoodGrimselServer::start_with(
+            "permit(principal, action, resource);",
+            &["~/runtime/"],
+            Some("~/bump.txt"),
+        );
+        let mut cfg = RemoteGrimselConfig::new(server.url(), "cache-agent", "cache-group");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        cfg.timeout = Duration::from_secs(5);
+        cfg.strict_record = true;
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote PolicyEngine");
+        let cache = broker::RoRuntimeCache::default();
+        let c_library = c_path(&library);
+        let c_secret = c_path(&secret);
+        let c_bump = c_path(&bump);
+        let run = run_session(
+            &home,
+            &engine,
+            SessionMode::ReadWrite,
+            Some(&cache),
+            |ctrl| unsafe {
+                let mut buf = [0u8; 32];
+                let read = |path: &CString, buf: &mut [u8]| {
+                    let fd = libc::syscall(
+                        libc::SYS_openat,
+                        libc::AT_FDCWD,
+                        path.as_ptr(),
+                        libc::O_RDONLY | libc::O_CLOEXEC,
+                        0,
+                    ) as i32;
+                    if fd < 0 {
+                        return -1;
+                    }
+                    let n = read_fd_into(fd, buf);
+                    libc::close(fd);
+                    n
+                };
+                for _ in 0..5 {
+                    if read(&c_library, &mut buf) != 11 || &buf[..11] != b"RUNTIME_LIB" {
+                        return 1;
+                    }
+                }
+                for _ in 0..3 {
+                    if read(&c_secret, &mut buf) != 8 {
+                        return 2;
+                    }
+                }
+                if read(&c_bump, &mut buf) != 4 {
+                    return 3;
+                }
+                for _ in 0..3 {
+                    if read(&c_library, &mut buf) != 11 {
+                        return 4;
+                    }
+                }
+                if !write_all_raw(ctrl, b"CACHE_OK") {
+                    return 5;
+                }
+                0
+            },
+        );
+        let (decides, records, _) = server.stop_and_collect();
+        assert_eq!(run.child_report, b"CACHE_OK");
+        let event_path = |event_json: &serde_json::Value| -> String {
+            let ev = event_from_json(event_json, 0).expect("valid wire event");
+            match ev.field_path(&["input".into(), "path".into()]) {
+                Some(dbox_proto::Value::String(s)) => s.clone(),
+                other => panic!("expected string path, got {other:?}"),
+            }
+        };
+        let decided = |path: &str| {
+            decides
+                .iter()
+                .filter(|(req, _)| event_path(&req.event) == path)
+                .count()
+        };
+        let recorded = |path: &str| {
+            records
+                .iter()
+                .filter(|req| event_path(&req.event) == path)
+                .count()
+        };
+        // Eight library opens: one decision per policy generation, the rest reuse it.
+        assert_eq!(decided("~/runtime/libruntime.so"), 2, "{decides:?}");
+        assert_eq!(recorded("~/runtime/libruntime.so"), 2);
+        // The server never marks the secret cacheable, so every open is decided and recorded.
+        assert_eq!(decided("~/.env"), 3);
+        assert_eq!(recorded("~/.env"), 3);
+        assert_eq!(decided("~/bump.txt"), 1);
+        let hits = run
+            .responses
+            .iter()
+            .flatten()
+            .filter(|event| event["cached"] == true)
+            .count();
+        assert_eq!(hits, 6, "{:?}", run.responses);
+        assert_eq!(cache.len(), 1, "the new generation replaced the old entry");
+        assert_eq!(engine.remote_policy_generation(), Some(2));
+    }
+
+    /// A loopback PDP that allows every request after `delay`, serving connections concurrently.
+    struct ConcurrentAllowServer {
+        addr: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        max_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        decides: Arc<std::sync::atomic::AtomicUsize>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl ConcurrentAllowServer {
+        fn start(delay: Duration) -> Self {
+            use std::sync::atomic::AtomicUsize;
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback PDP");
+            listener.set_nonblocking(true).expect("nonblocking PDP");
+            let addr = listener.local_addr().expect("PDP addr");
+            let stop = Arc::new(AtomicBool::new(false));
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let max_in_flight = Arc::new(AtomicUsize::new(0));
+            let decides = Arc::new(AtomicUsize::new(0));
+            let clock = Arc::new(AtomicI64::new(1_000_000_000));
+            let (stop_bg, max_bg, decides_bg) = (
+                Arc::clone(&stop),
+                Arc::clone(&max_in_flight),
+                Arc::clone(&decides),
+            );
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let (in_flight, max_in_flight, decides, clock) = (
+                                Arc::clone(&in_flight),
+                                Arc::clone(&max_bg),
+                                Arc::clone(&decides_bg),
+                                Arc::clone(&clock),
+                            );
+                            std::thread::spawn(move || {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                                let (line, body) = read_http_request(&mut stream);
+                                let ts_ns = clock.fetch_add(1_000_000, Ordering::SeqCst);
+                                let reply = if line.starts_with("POST /v1/decide") {
+                                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                                    max_in_flight.fetch_max(now, Ordering::SeqCst);
+                                    decides.fetch_add(1, Ordering::SeqCst);
+                                    std::thread::sleep(delay);
+                                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                                    let req: DecideRequest =
+                                        serde_json::from_str(&body).expect("DecideRequest");
+                                    let event =
+                                        event_from_json(&req.event, ts_ns).expect("wire event");
+                                    serde_json::to_string(&DecideResponse {
+                                        decision: DecisionKind::Allow,
+                                        ts_ns,
+                                        request_id: extract_request_id(&event).unwrap_or_default(),
+                                        generation: 1,
+                                        policy_hash: "concurrent".to_string(),
+                                        determining_policies: vec![PolicyRuleInfo {
+                                            id: "allow-all".to_string(),
+                                            revision: "1".to_string(),
+                                        }],
+                                        errors: Vec::new(),
+                                        taint_version: None,
+                                        delegation_task_id: None,
+                                        ro_runtime_cacheable: false,
+                                    })
+                                    .expect("serialize decide")
+                                } else if line.starts_with("POST /v1/record") {
+                                    serde_json::to_string(&RecordResponse {
+                                        recorded: true,
+                                        ts_ns,
+                                        offset: 0,
+                                    })
+                                    .expect("serialize record")
+                                } else {
+                                    serde_json::to_string(&HeartbeatResponse {
+                                        ok: true,
+                                        server_ts_ns: ts_ns,
+                                        current_generation: 1,
+                                    })
+                                    .expect("serialize heartbeat")
+                                };
+                                let _ = stream.write_all(
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                                        reply.len()
+                                    )
+                                    .as_bytes(),
+                                );
+                            });
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                max_in_flight,
+                decides,
+                handle: Some(handle),
+            }
+        }
+
+        fn engine(&self, timeout: Duration) -> PolicyEngine {
+            let mut cfg =
+                RemoteGrimselConfig::new(format!("http://{}", self.addr), "rw-agent", "rw-group");
+            cfg.heartbeat_interval = Duration::from_secs(60);
+            cfg.timeout = timeout;
+            PolicyEngine::open_remote(cfg).expect("open remote PolicyEngine")
+        }
+    }
+
+    impl Drop for ConcurrentAllowServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn x86_64_slow_remote_decision_is_refused_within_the_budget_without_failing_the_box() {
+        let fixture = tempfile::tempdir().expect("tempdir");
+        let home = std::fs::canonicalize(fixture.path()).expect("canonical home");
+        let file = home.join("slow.txt");
+        std::fs::write(&file, b"slow").unwrap();
+        let server = ConcurrentAllowServer::start(Duration::from_millis(2500));
+        // The configured timeout alone would let one decision run past the request deadline.
+        let engine = server.engine(Duration::from_secs(5));
+        let c_file = c_path(&file);
+        let started = Instant::now();
+        let run = run_session(
+            &home,
+            &engine,
+            SessionMode::ReadWrite,
+            None,
+            |ctrl| unsafe {
+                let fd = libc::syscall(
+                    libc::SYS_openat,
+                    libc::AT_FDCWD,
+                    c_file.as_ptr(),
+                    libc::O_RDONLY,
+                    0,
+                );
+                if fd != -1 || child_errno() != libc::EACCES {
+                    return 1;
+                }
+                if !write_all_raw(ctrl, b"SLOW_REFUSED") {
+                    return 2;
+                }
+                0
+            },
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(run.child_report, b"SLOW_REFUSED");
+        assert!(
+            elapsed < REQUEST_DEADLINE,
+            "the leg limit must end the call before the watchdog: {elapsed:?}"
+        );
+        let response = run.responses[0].as_ref().expect("a refusal response");
+        assert_eq!(response["outcome"], "denied", "{response}");
+        assert_eq!(response["broker_errno"], libc::EACCES);
+        assert_eq!(server.decides.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn x86_64_read_write_monitor_serves_concurrent_requests_on_its_worker_pool() {
+        let fixture = tempfile::tempdir().expect("tempdir");
+        let home = std::fs::canonicalize(fixture.path()).expect("canonical home");
+        let targets: Vec<PathBuf> = (0..4).map(|i| home.join(format!("file{i}.txt"))).collect();
+        for target in &targets {
+            std::fs::write(target, b"concurrent").unwrap();
+        }
+        let delay = Duration::from_millis(300);
+        let server = ConcurrentAllowServer::start(delay);
+        let engine = Arc::new(server.engine(Duration::from_secs(5)));
+        let (fatal, mut fatal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut monitor = FileMonitor::start(
+            Arc::clone(&engine),
+            DecisionRecorder::discarding(),
+            "rw-concurrency",
+            &home,
+            fatal,
+            Some(NativeMode::ReadWrite),
+        )
+        .expect("start read-write monitor");
+
+        let filter =
+            NativeFilesystemNotificationFilter::compile().expect("compile production filter");
+        let paths: Vec<CString> = targets.iter().map(|path| c_path(path)).collect();
+        let (child_ctrl, parent_ctrl) = UnixStream::pair().expect("control pair");
+        parent_ctrl
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let child_ctrl_fd = child_ctrl.as_raw_fd();
+        // SAFETY: the child and its children issue only raw syscalls and exit with `_exit`.
+        let pid = notify::checked(unsafe { libc::fork() }).expect("fork filtered child");
+        if pid == 0 {
+            unsafe {
+                libc::alarm(25);
+                close_other_fds(child_ctrl_fd);
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    libc::_exit(101);
+                }
+                let listener = match filter.install_listener() {
+                    Ok(fd) => fd,
+                    Err(_) => libc::_exit(102),
+                };
+                if notify::transfer(&child_ctrl, &[listener.as_raw_fd()]).is_err() {
+                    libc::_exit(103);
+                }
+                drop(listener);
+                // Wait until the monitor is registered before issuing filtered calls.
+                let mut go = 0_u8;
+                if libc::read(child_ctrl.as_raw_fd(), (&mut go as *mut u8).cast(), 1) != 1 {
+                    libc::_exit(104);
+                }
+                let mut children = [0; 4];
+                for (index, path) in paths.iter().enumerate() {
+                    let child = libc::fork();
+                    if child == 0 {
+                        for _ in 0..2 {
+                            let fd = libc::syscall(
+                                libc::SYS_openat,
+                                libc::AT_FDCWD,
+                                path.as_ptr(),
+                                libc::O_RDONLY,
+                                0,
+                            );
+                            if fd < 0 {
+                                libc::_exit(10);
+                            }
+                            libc::close(fd as i32);
+                        }
+                        libc::_exit(0);
+                    }
+                    children[index] = child;
+                }
+                for child in children {
+                    let mut status = 0;
+                    if libc::waitpid(child, &mut status, 0) != child
+                        || !libc::WIFEXITED(status)
+                        || libc::WEXITSTATUS(status) != 0
+                    {
+                        libc::_exit(105);
+                    }
+                }
+                libc::_exit(0);
+            }
+        }
+        let mut child = ChildGuard(Some(pid));
+        drop(child_ctrl);
+        let listener = notify::receive_handles(&parent_ctrl, 1)
+            .expect("receive listener")
+            .pop()
+            .expect("one listener");
+        let (fwd_tx, fwd_rx) = UnixStream::pair().expect("forwarding pair");
+        let forward_listener = listener.try_clone().expect("clone listener");
+        let forwarder = std::thread::spawn(move || {
+            while forward_next_native_notification(&fwd_tx, forward_listener.as_raw_fd())
+                .expect("forward notification")
+            {}
+        });
+        let (mut control, control_box) = UnixStream::pair().expect("registration pair");
+        let registration = monitor.registration();
+        let registered = std::thread::spawn(move || registration.register(control_box));
+        control.write_all(b"BOXFS\0\x02\0").expect("handoff header");
+        let root = open_root();
+        notify::transfer(
+            &control,
+            &[listener.as_raw_fd(), root.as_raw_fd(), fwd_rx.as_raw_fd()],
+        )
+        .expect("transfer handles");
+        control.write_all(&[1]).expect("closed marker");
+        let mut ack = [0_u8; 1];
+        control.read_exact(&mut ack).expect("registration ack");
+        assert_eq!(ack, [1]);
+        registered
+            .join()
+            .expect("registration thread")
+            .expect("read-write registration");
+        drop((listener, root, fwd_rx));
+
+        let started = Instant::now();
+        (&parent_ctrl).write_all(&[1]).expect("start the workload");
+        let status = child.reap();
+        let elapsed = started.elapsed();
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "filtered workload failed: {status}"
+        );
+        forwarder
+            .join()
+            .expect("forwarder exits after the workload");
+        monitor.stop().expect("monitor stops cleanly");
+        assert!(fatal_rx.try_recv().is_err(), "no fatal native failure");
+        assert_eq!(server.decides.load(Ordering::SeqCst), 8);
+        let max = server.max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            max >= 2,
+            "requests must overlap on the worker pool: max {max}"
+        );
+        assert!(
+            elapsed < delay * 6,
+            "eight {delay:?} decisions on four workers must not run serially: {elapsed:?}"
         );
     }
 }

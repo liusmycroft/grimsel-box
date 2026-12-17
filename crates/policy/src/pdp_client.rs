@@ -299,6 +299,27 @@ impl PdpClientInner {
         )
     }
 
+    /// Replay pending outcomes before a bounded decision, waiting for the replay lock only until
+    /// `deadline`, so another thread's replay cannot hold this decision past its budget.
+    fn flush_pending_records_before(&self, deadline: Instant) -> Result<(), ClientError> {
+        let _flush = loop {
+            match self.flush_lock.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(ClientError::Timeout(
+                            "pending audit replay did not finish before the call deadline"
+                                .to_string(),
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        self.flush_pending_locked(Some(deadline))
+    }
+
     fn flush_pending_records(&self, deadline: Option<Instant>) -> Result<(), ClientError> {
         let _flush = if deadline.is_some() {
             let Ok(guard) = self.flush_lock.try_lock() else {
@@ -308,6 +329,11 @@ impl PdpClientInner {
         } else {
             self.flush_lock.lock().unwrap_or_else(|e| e.into_inner())
         };
+        self.flush_pending_locked(deadline)
+    }
+
+    /// Replay pending outcomes in order while the caller holds `flush_lock`.
+    fn flush_pending_locked(&self, deadline: Option<Instant>) -> Result<(), ClientError> {
         let mut first_perm_err = None;
         loop {
             let (event, envelope) = {
@@ -635,7 +661,23 @@ impl PdpClient {
         event: &Event,
         envelope: Option<RequestEnvelope>,
     ) -> Result<DecideResponse, ClientError> {
-        self.inner.flush_pending_records(None)?;
+        self.decide_with_envelope_until(event, envelope, None)
+    }
+
+    /// Evaluates `event` like [`PdpClient::decide_with_envelope_sync`], finishing the pending
+    /// replay and the decision before `deadline` when one is given.
+    ///
+    /// A call that would pass `deadline` fails with [`ClientError::Timeout`].
+    pub fn decide_with_envelope_until(
+        &self,
+        event: &Event,
+        envelope: Option<RequestEnvelope>,
+        deadline: Option<Instant>,
+    ) -> Result<DecideResponse, ClientError> {
+        match deadline {
+            Some(end) => self.inner.flush_pending_records_before(end)?,
+            None => self.inner.flush_pending_records(None)?,
+        }
         let url = self.url("/v1/decide");
         let merged = self.merge_envelope(envelope);
         let extra_deleg = merged.as_ref().and_then(|e| e.delegation.as_deref());
@@ -643,11 +685,12 @@ impl PdpClient {
             event: event_to_json(event),
             envelope: merged.clone(),
         };
-        post_json(
+        post_json_until(
             &self.inner.agent,
             &url,
             self.inner.auth_header.as_deref(),
             &body,
+            deadline,
         )
         .map_err(|err| self.inner.redact_error(err, extra_deleg))
     }
@@ -676,6 +719,17 @@ impl PdpClient {
         event: &Event,
         envelope: Option<RequestEnvelope>,
     ) -> Result<RecordResponse, RecordError> {
+        self.record_with_envelope_detailed_until(event, envelope, None)
+    }
+
+    /// Records an outcome like [`PdpClient::record_with_envelope_detailed`], giving up before
+    /// `deadline` when one is given; a timed-out outcome is buffered for replay.
+    pub fn record_with_envelope_detailed_until(
+        &self,
+        event: &Event,
+        envelope: Option<RequestEnvelope>,
+        deadline: Option<Instant>,
+    ) -> Result<RecordResponse, RecordError> {
         let envelope = self.merge_envelope(envelope);
         let extra_deleg = envelope.as_ref().and_then(|e| e.delegation.as_deref());
         match send_record_once_or_connect_retry(
@@ -684,7 +738,7 @@ impl PdpClient {
             self.inner.auth_header.as_deref(),
             event,
             envelope.as_ref(),
-            None,
+            deadline,
         ) {
             Ok(resp) => Ok(resp),
             Err(err) => {
@@ -894,9 +948,35 @@ fn post_json<B: Serialize, T: DeserializeOwned>(
     auth_header: Option<&str>,
     body: &B,
 ) -> Result<T, ClientError> {
-    let resp = apply_auth(agent.post(url), auth_header)
-        .send_json(body)
-        .map_err(map_ureq_error)?;
+    post_json_until(agent, url, auth_header, body, None)
+}
+
+fn post_json_until<B: Serialize, T: DeserializeOwned>(
+    agent: &ureq::Agent,
+    url: &str,
+    auth_header: Option<&str>,
+    body: &B,
+    deadline: Option<Instant>,
+) -> Result<T, ClientError> {
+    let request = apply_auth(agent.post(url), auth_header);
+    let resp = match deadline {
+        None => request.send_json(body),
+        Some(end) => {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ClientError::Timeout(
+                    "no time left before the call deadline".to_string(),
+                ));
+            }
+            let timeout = agent.config().timeouts().global.unwrap_or(remaining);
+            request
+                .config()
+                .timeout_global(Some(timeout.min(remaining)))
+                .build()
+                .send_json(body)
+        }
+    }
+    .map_err(map_ureq_error)?;
     decode_response(resp)
 }
 

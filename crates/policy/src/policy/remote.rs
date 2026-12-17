@@ -22,8 +22,11 @@ use dbox_proto::{
 };
 
 use super::SchemaStage;
+use crate::budget::{self, RuntimeCacheGrant};
 use crate::outcome::Delivery;
-use crate::pdp_client::{PdpClient, PdpClientConfig, RecordError, redact_secret_tokens};
+use crate::pdp_client::{
+    ClientError, PdpClient, PdpClientConfig, RecordError, redact_secret_tokens,
+};
 use crate::request::{ActionRequest, FsOperation, Principal, Request, RequestId, RequestLease};
 use crate::schema::{ActionIdentity, GovernedBox, attr, fs_action_id, fs_operation_entity};
 use crate::{
@@ -227,6 +230,38 @@ impl Drop for InFlightReservation<'_> {
     }
 }
 
+/// Monotonic policy generations observed from decisions and heartbeats.
+#[derive(Default)]
+struct PolicyGenerations {
+    /// Latest generation returned by `/v1/decide`, reported back on heartbeats.
+    evaluated: AtomicU64,
+    /// Latest generation returned by either `/v1/decide` or `/v1/agents/heartbeat`.
+    server: AtomicU64,
+}
+
+impl PolicyGenerations {
+    fn record_decision(&self, generation: u64) {
+        if generation > 0 {
+            self.evaluated.fetch_max(generation, Ordering::AcqRel);
+            self.server.fetch_max(generation, Ordering::AcqRel);
+        }
+    }
+
+    fn record_server(&self, generation: u64) {
+        if generation > 0 {
+            self.server.fetch_max(generation, Ordering::AcqRel);
+        }
+    }
+
+    fn evaluated(&self) -> Option<u64> {
+        Some(self.evaluated.load(Ordering::Acquire)).filter(|generation| *generation > 0)
+    }
+
+    fn server(&self) -> Option<u64> {
+        Some(self.server.load(Ordering::Acquire)).filter(|generation| *generation > 0)
+    }
+}
+
 /// Remote policy authority delegating decisions, history recording, IFC, and heartbeats to
 /// `grimsel`.
 pub(super) struct RemoteAuthority {
@@ -235,7 +270,7 @@ pub(super) struct RemoteAuthority {
     request_scope: Arc<()>,
     in_flight: Arc<Mutex<InFlightTable>>,
     log_only: bool,
-    last_generation: Arc<AtomicU64>,
+    generations: Arc<PolicyGenerations>,
     heartbeat_stop: Arc<(Mutex<bool>, Condvar)>,
     heartbeat_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -278,7 +313,7 @@ impl RemoteAuthority {
         client.set_delegation_token(config.delegation_token);
         client.set_task_id(config.task_id);
 
-        let last_generation = Arc::new(AtomicU64::new(0));
+        let generations = Arc::new(PolicyGenerations::default());
         let heartbeat_stop = Arc::new((Mutex::new(false), Condvar::new()));
         let heartbeat_thread = spawn_heartbeat_thread(
             client.clone(),
@@ -286,7 +321,7 @@ impl RemoteAuthority {
             config.conversation_id,
             config.workload,
             config.heartbeat_interval,
-            Arc::clone(&last_generation),
+            Arc::clone(&generations),
             Arc::clone(&heartbeat_stop),
         );
 
@@ -296,7 +331,7 @@ impl RemoteAuthority {
             request_scope: Arc::new(()),
             in_flight: Arc::new(Mutex::new(InFlightTable::default())),
             log_only: false,
-            last_generation,
+            generations,
             heartbeat_stop,
             heartbeat_thread: Mutex::new(heartbeat_thread),
         })
@@ -367,6 +402,24 @@ impl RemoteAuthority {
         override_envelope: Option<RequestEnvelope>,
         linked_source_move_id: Option<String>,
     ) -> (Decision, Option<RequestId>) {
+        let (decision, request_id, _) =
+            self.decide_with_grant(request, override_envelope, linked_source_move_id);
+        (decision, request_id)
+    }
+
+    /// The latest policy generation any remote response reported, or `None` before the first.
+    pub(super) fn last_generation(&self) -> Option<u64> {
+        self.generations.server()
+    }
+
+    /// Evaluates one [`Request`] like [`RemoteAuthority::decide_with_envelope`], also returning
+    /// the authority's read-only runtime cache grant for an allowed decision that carries one.
+    pub(super) fn decide_with_grant(
+        &self,
+        request: &Request<'_>,
+        override_envelope: Option<RequestEnvelope>,
+        linked_source_move_id: Option<String>,
+    ) -> (Decision, Option<RequestId>, Option<RuntimeCacheGrant>) {
         // Only filesystem requests carry host-path, inode, nlink, or rename-correlation metadata
         // across `decide` -> `record`; non-filesystem requests (such as DNS `Connect`, `Http`,
         // `McpCall`, `ShellExec`, `ShellSpawn`) must never consume `InFlightTable` capacity.
@@ -378,7 +431,7 @@ impl RemoteAuthority {
                         P0202,
                         "remote grimsel in-flight request table at capacity ({MAX_IN_FLIGHT_REQUESTS}); failing closed"
                     );
-                    return (Decision::internal_fault(), None);
+                    return (Decision::internal_fault(), None, None);
                 }
             }
         } else {
@@ -391,7 +444,7 @@ impl RemoteAuthority {
                 Ok(built) => built,
                 Err(reason) => {
                     diagnostics::diag!(P0202, "invalid remote request path: {reason}; denying");
-                    return (Decision::internal_fault(), None);
+                    return (Decision::internal_fault(), None, None);
                 }
             };
         if let Some(ref mut entry) = in_flight {
@@ -413,12 +466,39 @@ impl RemoteAuthority {
             None => derived_envelope,
         };
 
-        match self.client.decide_with_envelope_sync(&event, envelope) {
-            Ok(resp) => self.map_decide_response(resp, remote_request_id, in_flight, reservation),
+        let deadline = budget::call_deadline();
+        match self
+            .client
+            .decide_with_envelope_until(&event, envelope, deadline)
+        {
+            Ok(resp) => {
+                let grant = (resp.ro_runtime_cacheable
+                    && resp.decision == DecisionKind::Allow
+                    && resp.errors.is_empty())
+                .then(|| RuntimeCacheGrant {
+                    generation: resp.generation,
+                    policy_hash: resp.policy_hash.clone(),
+                });
+                let (decision, request_id) =
+                    self.map_decide_response(resp, remote_request_id, in_flight, reservation);
+                let grant = grant.filter(|_| {
+                    matches!(
+                        decision,
+                        Decision::Allow {
+                            would_deny: None,
+                            ..
+                        }
+                    )
+                });
+                (decision, request_id, grant)
+            }
             Err(err) => {
+                if deadline.is_some() && matches!(err, ClientError::Timeout(_)) {
+                    budget::note_timeout();
+                }
                 let err_msg = self.client.redact(&err.to_string());
                 diagnostics::diag!(P0202, "remote grimsel decision failed: {err_msg}; denying");
-                (Decision::internal_fault(), None)
+                (Decision::internal_fault(), None, None)
             }
         }
     }
@@ -479,7 +559,11 @@ impl RemoteAuthority {
             return Ok(());
         }
 
-        match self.client.record_with_envelope_detailed(&event, envelope) {
+        match self.client.record_with_envelope_detailed_until(
+            &event,
+            envelope,
+            budget::call_deadline(),
+        ) {
             Ok(_) => Ok(()),
             Err(RecordError::Buffered(err)) => Err(PolicyError::OutcomeKept(
                 self.client.redact(&err.to_string()),
@@ -561,10 +645,7 @@ impl RemoteAuthority {
         in_flight: Option<InFlightRequest>,
         reservation: Option<InFlightReservation<'_>>,
     ) -> (Decision, Option<RequestId>) {
-        if resp.generation > 0 {
-            self.last_generation
-                .store(resp.generation, Ordering::Relaxed);
-        }
+        self.generations.record_decision(resp.generation);
 
         let attribution: Vec<PolicyAttribution> = resp
             .determining_policies
@@ -1248,7 +1329,7 @@ fn spawn_heartbeat_thread(
     conversation_id: Option<String>,
     workload: Option<String>,
     interval: Duration,
-    last_generation: Arc<AtomicU64>,
+    generations: Arc<PolicyGenerations>,
     stop: Arc<(Mutex<bool>, Condvar)>,
 ) -> Option<JoinHandle<()>> {
     let host = detect_hostname();
@@ -1257,7 +1338,6 @@ fn spawn_heartbeat_thread(
         .name("grimsel-box-heartbeat".to_string())
         .spawn(move || {
             let send_once = || {
-                let gen_val = last_generation.load(Ordering::Relaxed);
                 let req = HeartbeatRequest {
                     agent_id: identity.agent_id.clone(),
                     group_id: identity.group_id.clone(),
@@ -1266,12 +1346,15 @@ fn spawn_heartbeat_thread(
                     pid,
                     conversation_id: conversation_id.clone(),
                     workload: workload.clone(),
-                    policy_generation: (gen_val > 0).then_some(gen_val),
+                    policy_generation: generations.evaluated(),
                     labels: BTreeMap::new(),
                 };
-                if let Err(err) = client.send_heartbeat(&req) {
-                    let err_msg = client.redact(&err.to_string());
-                    diagnostics::diag!(warning, "remote grimsel heartbeat failed: {err_msg}");
+                match client.send_heartbeat(&req) {
+                    Ok(resp) => generations.record_server(resp.current_generation),
+                    Err(err) => {
+                        let err_msg = client.redact(&err.to_string());
+                        diagnostics::diag!(warning, "remote grimsel heartbeat failed: {err_msg}");
+                    }
                 }
             };
 
@@ -2797,6 +2880,151 @@ pub(crate) mod tests {
         drop(final_id);
         assert_eq!(engine.in_flight_len_for_test(), 0);
 
+        engine.shutdown_remote();
+    }
+
+    fn heartbeat_or(line: &str, decide: impl FnOnce() -> String) -> (&'static str, String) {
+        if line.starts_with("POST /v1/agents/heartbeat") {
+            (
+                "200 OK",
+                r#"{"ok":true,"server_ts_ns":1,"current_generation":7}"#.to_string(),
+            )
+        } else if line.starts_with("POST /v1/decide") {
+            ("200 OK", decide())
+        } else if line.starts_with("POST /v1/record") {
+            ("200 OK", RECORDED_BODY.to_string())
+        } else {
+            ("404 Not Found", "{}".to_string())
+        }
+    }
+
+    fn read_request(path: &ApprovedPath) -> Request<'_> {
+        Request::Fs {
+            path,
+            operation: FsOperation::ReadContent,
+        }
+    }
+
+    #[test]
+    fn remote_cache_grant_follows_ro_runtime_cacheable_on_enforced_allows_only() {
+        let grimsel = MockGrimsel::start(|line, body| {
+            let denied = body.to_string().contains("denied-runtime");
+            let plain = body.to_string().contains("plain-runtime");
+            heartbeat_or(line, || {
+                if denied {
+                    r#"{"decision":"deny","ts_ns":1,"request_id":"r","generation":7,"policy_hash":"h7","determining_policies":[{"id":"no-runtime","revision":"1"}],"ro_runtime_cacheable":true}"#.to_string()
+                } else if plain {
+                    r#"{"decision":"allow","ts_ns":1,"request_id":"r","generation":7,"policy_hash":"h7"}"#.to_string()
+                } else {
+                    r#"{"decision":"allow","ts_ns":1,"request_id":"r","generation":7,"policy_hash":"h7","ro_runtime_cacheable":true}"#.to_string()
+                }
+            })
+        });
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-cache", "team-cache");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let governed = GovernedBox::assigned("cache-box");
+        assert!(matches!(engine.remote_policy_generation(), None | Some(7)));
+
+        let runtime = ApprovedPath::interpreter_resolved("/usr/lib/libcached.so");
+        let (decision, request_id, grant) =
+            engine.decide_with_cache_grant(&governed, &Principal::agent(), &read_request(&runtime));
+        assert!(decision.is_allow(), "{decision:?}");
+        assert!(request_id.is_some());
+        assert_eq!(
+            grant,
+            Some(RuntimeCacheGrant {
+                generation: 7,
+                policy_hash: "h7".to_string(),
+            })
+        );
+        assert_eq!(engine.remote_policy_generation(), Some(7));
+
+        let plain = ApprovedPath::interpreter_resolved("/usr/lib/plain-runtime.so");
+        let (decision, _, grant) =
+            engine.decide_with_cache_grant(&governed, &Principal::agent(), &read_request(&plain));
+        assert!(decision.is_allow());
+        assert_eq!(grant, None, "an unmarked allow grants nothing");
+
+        let denied = ApprovedPath::interpreter_resolved("/usr/lib/denied-runtime.so");
+        let (decision, request_id, grant) =
+            engine.decide_with_cache_grant(&governed, &Principal::agent(), &read_request(&denied));
+        assert!(!decision.is_allow());
+        assert!(request_id.is_none());
+        assert_eq!(grant, None, "a denial never grants reuse");
+        engine.shutdown_remote();
+
+        let history = tempfile::tempdir().expect("history");
+        let local = PolicyEngine::open(
+            vec![Policy {
+                origin: "local.dw".into(),
+                text: "permit(principal, action, resource);".into(),
+            }],
+            &history.path().join("dogwood.redb"),
+        )
+        .expect("open local");
+        let (decision, _, grant) =
+            local.decide_with_cache_grant(&governed, &Principal::agent(), &read_request(&runtime));
+        assert!(decision.is_allow());
+        assert_eq!(grant, None, "the local engine never grants reuse");
+        assert_eq!(local.remote_policy_generation(), None);
+    }
+
+    #[test]
+    fn call_budget_cuts_a_slow_remote_decision_and_marks_the_timeout() {
+        let grimsel = MockGrimsel::start(|line, _| {
+            heartbeat_or(line, || {
+                thread::sleep(Duration::from_millis(800));
+                ALLOW_BODY.to_string()
+            })
+        });
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-slow", "team-slow");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        cfg.timeout = Duration::from_secs(5);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let governed = GovernedBox::assigned("slow-box");
+        let path = ApprovedPath::interpreter_resolved("/workspace/slow.txt");
+
+        let started = std::time::Instant::now();
+        let budget =
+            crate::CallBudget::enter(started + Duration::from_secs(3), Duration::from_millis(200));
+        let (decision, request_id) =
+            engine.decide(&governed, &Principal::agent(), &read_request(&path));
+        let elapsed = started.elapsed();
+        assert!(matches!(
+            decision,
+            Decision::Deny {
+                reason: DenyReason::InternalFault,
+                ..
+            }
+        ));
+        assert!(request_id.is_none());
+        assert!(budget.timed_out(), "the cut call must mark its budget");
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "the leg limit must end the call early: {elapsed:?}"
+        );
+        drop(budget);
+
+        // A spent budget refuses without waiting for the server at all.
+        let spent = crate::CallBudget::enter(std::time::Instant::now(), Duration::from_secs(1));
+        let started = std::time::Instant::now();
+        let (decision, _) = engine.decide(&governed, &Principal::agent(), &read_request(&path));
+        assert!(!decision.is_allow());
+        assert!(spent.timed_out());
+        assert!(started.elapsed() < Duration::from_millis(100));
+        drop(spent);
+
+        // A generous budget lets the same slow decision complete.
+        thread::sleep(Duration::from_millis(900));
+        let roomy = crate::CallBudget::enter(
+            std::time::Instant::now() + Duration::from_secs(4),
+            Duration::from_secs(3),
+        );
+        let (decision, _) = engine.decide(&governed, &Principal::agent(), &read_request(&path));
+        assert!(decision.is_allow(), "{decision:?}");
+        assert!(!roomy.timed_out());
+        drop(roomy);
         engine.shutdown_remote();
     }
 }

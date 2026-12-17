@@ -19,7 +19,7 @@ use sha2::{Digest as _, Sha256};
 use crate::error::{BoxError, ConfigError, TrampolineError};
 use crate::record::config::filesystem::{self, DirectGrant, DirectReach, FilesystemContext};
 use crate::record::config::process::{MachTable, ProcessSpec};
-use crate::record::config::{AuthoritySource, ProcessTables, Record};
+use crate::record::config::{AuthoritySource, NativeFilesystemMode, ProcessTables, Record};
 use crate::record::layout::{BoxRoot, disk_identity, lies_within, respelled_under};
 use crate::run::contain::executable;
 use crate::run::contain::runtime_minimum::{self, MinimumCell};
@@ -886,9 +886,7 @@ impl Boundary {
             file_watching: cfg!(target_os = "macos") && spec.file_watching,
             mach: cfg!(target_os = "macos").then_some(&spec.mach),
             native_egress: launch.egress == EgressMode::Native,
-            native_filesystem_policy: spec
-                .native_filesystem_policy
-                .unwrap_or(stored.experimental_features.native_filesystem_policy),
+            native_filesystem_mode: stored.experimental_features.native_mode_for(spec),
         });
 
         // The digest covers the exact bytes written, so the trampoline verifies what this process
@@ -1065,7 +1063,8 @@ struct DisclosureInputs<'a> {
     /// The Mach table to state, on macOS only, because Linux ignores it.
     mach: Option<&'a MachTable>,
     native_egress: bool,
-    native_filesystem_policy: bool,
+    /// The native filesystem mode this process runs under, or `None` without native policy.
+    native_filesystem_mode: Option<NativeFilesystemMode>,
 }
 
 /// The message a box prints for a `table` that selects file watching, at startup and again
@@ -1120,10 +1119,19 @@ fn disclosure(inputs: &DisclosureInputs<'_>) -> Vec<DisclosureMessage> {
     use ::diagnostics::{Code, Kind};
     let grant = Kind::Coded(Code::B0201);
     let table = inputs.table;
-    let coverage = if inputs.native_filesystem_policy {
-        "with experimental native policy checks for open, create, unlink, rename, and truncate over these paths"
-    } else {
-        "with no policy decision over these paths"
+    let coverage = match inputs.native_filesystem_mode {
+        Some(NativeFilesystemMode::Full) if cfg!(target_os = "linux") => {
+            "with experimental native policy checks for open, create, unlink, rename, and truncate over these paths; hard links are refused"
+        }
+        Some(NativeFilesystemMode::Full) => {
+            "with experimental native policy checks for open, create, unlink, rename, and truncate over these paths"
+        }
+        Some(NativeFilesystemMode::ReadWrite) => {
+            "with experimental read-write native policy checks for open, create, mkdir, symlink, \
+             and truncate over these paths; unlink, rmdir, and rename run only inside the private \
+             /tmp, are refused elsewhere, and hard links are refused"
+        }
+        None => "with no policy decision over these paths",
     };
     let mut messages = Vec::new();
     let mut lines = vec![format!(

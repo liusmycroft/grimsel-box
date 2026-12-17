@@ -842,8 +842,8 @@ impl HostedBox {
         owned: Lock,
         workspace: &Path,
         home: &Path,
-        #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))] entry_guard: Option<
-            std::sync::Arc<crate::run::native_enforcement::EntryGuard>,
+        #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))] native_mode: Option<
+            crate::run::native_enforcement::NativeMode,
         >,
     ) -> Result<Self, BoxError> {
         let history_flusher = if policy.is_remote() {
@@ -1097,7 +1097,7 @@ impl HostedBox {
                     .expect("the box records its operator home"),
                 coordinator_fatal_sender.clone(),
                 #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
-                entry_guard,
+                native_mode,
             )?)
         } else {
             None

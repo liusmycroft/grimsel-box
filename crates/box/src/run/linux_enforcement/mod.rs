@@ -26,6 +26,14 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 const STOP_WAIT: Duration = REQUEST_DEADLINE.saturating_add(Duration::from_secs(1));
 const FATAL_STOP_WAIT: Duration = Duration::from_secs(1);
 const WATCH_INTERVAL: Duration = Duration::from_millis(25);
+/// The share of the request deadline that remote policy calls of one request may spend.
+const POLICY_BUDGET: Duration = Duration::from_secs(4);
+/// The longest single remote decide or record call of one native request.
+const POLICY_LEG: Duration = Duration::from_millis(1500);
+/// Concurrent request handlers of one `read-write` registration.
+const READ_WRITE_WORKERS: usize = 4;
+/// Forwarded requests a `read-write` registration queues before its reader waits.
+const READ_WRITE_QUEUE: usize = 64;
 
 fn failure(reason: impl ToString) -> BoxError {
     SuperviseError::Native {
@@ -45,12 +53,28 @@ struct Worker {
     task: JoinHandle<()>,
     busy: Arc<Mutex<Option<Instant>>>,
 }
+
+/// How the monitor executes the mediated requests of its workloads.
+pub(crate) enum NativeMode {
+    /// The BPF LSM entry guard binds each delete and rename to its approved identities.
+    Full(Arc<EntryGuard>),
+    /// No entry guard; delete and rename run only inside the private `/tmp`, one at a time.
+    ReadWrite,
+}
+
+/// The monitor's own form of [`NativeMode`].
+enum Execution {
+    Full(Arc<guard::Guard>),
+    ReadWrite { private_tmp: Mutex<()> },
+}
+
 struct State {
-    guard: Arc<guard::Guard>,
+    execution: Execution,
     engine: Arc<PolicyEngine>,
     recorder: Arc<DecisionRecorder>,
     resolver: PathResolver,
     governed: GovernedBox,
+    cache: broker::RoRuntimeCache,
     stopped: AtomicBool,
     fatal_reason: OnceLock<String>,
     workers: Mutex<Vec<Worker>>,
@@ -94,19 +118,25 @@ impl FileMonitor {
         name: &str,
         home: &Path,
         fatal: tokio::sync::mpsc::UnboundedSender<BoxError>,
-        guard: Option<Arc<EntryGuard>>,
+        mode: Option<NativeMode>,
     ) -> Result<Self, BoxError> {
-        let guard = guard.ok_or_else(|| {
+        let execution = match mode.ok_or_else(|| {
             failure("native entry guard was not loaded; start Box with CAP_BPF and CAP_PERFMON")
-        })?;
+        })? {
+            NativeMode::Full(guard) => Execution::Full(guard),
+            NativeMode::ReadWrite => Execution::ReadWrite {
+                private_tmp: Mutex::new(()),
+            },
+        };
         let state = Arc::new(State {
-            guard,
+            execution,
             engine,
             recorder,
             resolver: PathResolver::over([PathBuf::from("/")])
                 .map_err(failure)?
                 .reporting_under(home),
             governed: GovernedBox::assigned(name),
+            cache: broker::RoRuntimeCache::default(),
             stopped: AtomicBool::new(false),
             fatal_reason: OnceLock::new(),
             workers: Mutex::new(Vec::new()),
@@ -198,33 +228,59 @@ impl Drop for FileMonitor {
         let _ = self.stop();
     }
 }
+/// Serve one forwarded request under a fresh remote-call budget.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_forwarded_request(
-    guard: &guard::Worker,
+    execution: broker::EntryExecution<'_>,
     resolver: &PathResolver,
     engine: &PolicyEngine,
     recorder: &DecisionRecorder,
     governed: &GovernedBox,
     root: RawFd,
     listener: RawFd,
+    cache: Option<&broker::RoRuntimeCache>,
     request: notify::Request,
 ) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
     let request = notify::normalize(request);
+    // Remote calls stop before the watchdog deadline, so a slow PDP refuses one request
+    // instead of ending the box.
+    let budget = policy::CallBudget::enter(Instant::now() + POLICY_BUDGET, POLICY_LEG);
     let response = if (request.data.number == libc::SYS_openat as i32
         && (request.data.args[2] & libc::O_CREAT as u64 == 0
             || request.data.args[2] & libc::O_PATH as u64 != 0))
         || request.data.number == libc::SYS_truncate as i32
     {
-        broker::file_request(
-            resolver, engine, root, listener, &request, governed, recorder,
+        broker::file_request_cached(
+            resolver, engine, root, listener, &request, governed, recorder, cache,
         )
     } else {
         broker::entry_request(
-            guard, resolver, engine, root, listener, &request, governed, recorder,
+            execution, resolver, engine, root, listener, &request, governed, recorder,
         )
     };
     match response {
         Ok(response) => {
+            // A test-harness protocol line, not a message.
+            #[cfg(feature = "test-support")]
+            #[allow(clippy::print_stderr)]
+            {
+                eprintln!("NATIVE_RESEARCH_EVENT={response}");
+            }
+            Ok(Some(response))
+        }
+        Err(error)
+            if error
+                .downcast_ref::<broker::PolicyHistoryFailed>()
+                .is_some()
+                && budget.timed_out() =>
+        {
+            // The broker already answered EACCES. A remote call that ran out of budget is a
+            // fail-closed refusal of this request, not a broken policy history.
+            let response = serde_json::json!({
+                "outcome": "denied",
+                "refusal": "remote policy call exceeded the native request budget",
+                "broker_errno": libc::EACCES,
+            });
             // A test-harness protocol line, not a message.
             #[cfg(feature = "test-support")]
             #[allow(clippy::print_stderr)]
@@ -251,80 +307,22 @@ fn dispatch_forwarded_request(
     }
 }
 
+type WorkerResult = Result<(), Box<dyn std::error::Error>>;
+
 impl Registration {
-    pub(crate) fn register(&self, mut control: std::os::unix::net::UnixStream) -> io::Result<()> {
-        control.set_read_timeout(Some(REQUEST_DEADLINE))?;
-        control.set_write_timeout(Some(REQUEST_DEADLINE))?;
-        fault::at("registration")?;
-        if self.0.stopped.load(Ordering::Acquire) {
-            return Err(io::Error::other("native monitor stopped"));
-        }
-        let mut header = [0_u8; 8];
-        control.read_exact(&mut header)?;
-        if header != *b"BOXFS\0\x02\0" {
-            return Err(io::Error::other(
-                "unsupported native filesystem handoff version",
-            ));
-        }
-        let mut handles = notify::receive_handles(&control, 3)?;
-        let mut closed = [0_u8; 1];
-        control.read_exact(&mut closed)?;
-        notify::validate_registration(&header, &handles, closed[0])?;
-        let mut forwarded = std::os::unix::net::UnixStream::from(
-            handles.pop().expect("validated forwarding handle"),
-        );
-        forwarded.set_read_timeout(Some(REQUEST_DEADLINE))?;
+    /// Spawn one monitor thread whose failure or panic fails the monitor.
+    fn spawn(
+        &self,
+        name: &str,
+        busy: Arc<Mutex<Option<Instant>>>,
+        body: impl FnOnce(&State) -> WorkerResult + Send + 'static,
+    ) -> io::Result<Worker> {
         let state = Arc::clone(&self.0);
-        let busy = Arc::new(Mutex::new(None));
-        let active = Arc::clone(&busy);
-        let (ready, registered) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-        let worker = std::thread::Builder::new()
-            .name("linux-native-policy".into())
+        let task = std::thread::Builder::new()
+            .name(name.into())
             .spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || -> Result<(), Box<dyn std::error::Error>> {
-                        let guard =
-                            match (|| -> Result<guard::Worker, Box<dyn std::error::Error>> {
-                                notify::checked(unsafe { libc::unshare(libc::CLONE_FS) })?;
-                                fault::at("worker-registration")?;
-                                Ok(state.guard.register()?)
-                            })() {
-                                Ok(guard) => {
-                                    ready.send(Ok(()))?;
-                                    guard
-                                }
-                                Err(error) => {
-                                    let _ = ready.send(Err(error.to_string()));
-                                    return Err(error);
-                                }
-                            };
-                        let listener = handles[0].as_raw_fd();
-                        let root = handles[1].as_raw_fd();
-                        while !state.stopped.load(Ordering::Acquire) {
-                            let request = match notify::receive_forwarded(&mut forwarded) {
-                                Ok(request) => request,
-                                Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
-                                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
-                                Err(error) => return Err(error.into()),
-                            };
-                            let _active = ActiveRequest::begin(Arc::clone(&active))?;
-                            if state.stopped.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let _ = dispatch_forwarded_request(
-                                &guard,
-                                &state.resolver,
-                                &state.engine,
-                                &state.recorder,
-                                &state.governed,
-                                root,
-                                listener,
-                                request,
-                            )?;
-                        }
-                        Ok(())
-                    },
-                ));
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&state)));
                 let reason = match outcome {
                     Ok(Ok(())) => None,
                     Ok(Err(error)) => Some(error.to_string()),
@@ -334,6 +332,11 @@ impl Registration {
                     state.fail(reason);
                 }
             })?;
+        Ok(Worker { task, busy })
+    }
+
+    /// Join finished monitor threads, then watch `started` beside the live ones.
+    fn adopt(&self, started: Vec<Worker>) -> io::Result<()> {
         let mut workers = self
             .0
             .workers
@@ -351,28 +354,259 @@ impl Registration {
                 index += 1;
             }
         }
-        workers.push(Worker { task: worker, busy });
-        drop(workers);
-        match registered.recv_timeout(REQUEST_DEADLINE) {
-            Ok(Ok(())) => {}
-            Ok(Err(reason)) => {
-                self.0.stopped.store(true, Ordering::Release);
-                return Err(io::Error::other(format!(
-                    "native worker registration failed: {reason}"
-                )));
+        workers.extend(started);
+        Ok(())
+    }
+
+    /// Wait until `count` workers report their registration, refusing the first failure.
+    fn await_ready(
+        &self,
+        registered: &std::sync::mpsc::Receiver<Result<(), String>>,
+        count: usize,
+    ) -> io::Result<()> {
+        let deadline = Instant::now() + REQUEST_DEADLINE;
+        for _ in 0..count {
+            match registered.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => {
+                    self.0.stopped.store(true, Ordering::Release);
+                    return Err(io::Error::other(format!(
+                        "native worker registration failed: {reason}"
+                    )));
+                }
+                Err(error) => {
+                    self.0.stopped.store(true, Ordering::Release);
+                    let detail = self
+                        .0
+                        .fatal_reason
+                        .get()
+                        .map(String::as_str)
+                        .unwrap_or("worker exited before reporting status");
+                    return Err(io::Error::other(format!(
+                        "native worker registration failed: {detail} ({error})"
+                    )));
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// One guarded worker reads and serves every request of this registration in order.
+    fn start_full(
+        &self,
+        handles: Vec<std::os::fd::OwnedFd>,
+        mut forwarded: std::os::unix::net::UnixStream,
+    ) -> io::Result<()> {
+        let busy = Arc::new(Mutex::new(None));
+        let active = Arc::clone(&busy);
+        let (ready, registered) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let worker = self.spawn("linux-native-policy", busy, move |state| {
+            let Execution::Full(entry_guard) = &state.execution else {
+                return Err("full-mode worker started without its entry guard".into());
+            };
+            let guard = match (|| -> Result<guard::Worker, Box<dyn std::error::Error>> {
+                notify::checked(unsafe { libc::unshare(libc::CLONE_FS) })?;
+                fault::at("worker-registration")?;
+                Ok(entry_guard.register()?)
+            })() {
+                Ok(guard) => {
+                    ready.send(Ok(()))?;
+                    guard
+                }
+                Err(error) => {
+                    let _ = ready.send(Err(error.to_string()));
+                    return Err(error);
+                }
+            };
+            let listener = handles[0].as_raw_fd();
+            let root = handles[1].as_raw_fd();
+            while !state.stopped.load(Ordering::Acquire) {
+                let request = match notify::receive_forwarded(&mut forwarded) {
+                    Ok(request) => request,
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
+                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+                    Err(error) => return Err(error.into()),
+                };
+                let _active = ActiveRequest::begin(Arc::clone(&active))?;
+                if state.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = dispatch_forwarded_request(
+                    broker::EntryExecution::Guarded(&guard),
+                    &state.resolver,
+                    &state.engine,
+                    &state.recorder,
+                    &state.governed,
+                    root,
+                    listener,
+                    Some(&state.cache),
+                    request,
+                )?;
+            }
+            Ok(())
+        })?;
+        self.adopt(vec![worker])?;
+        self.await_ready(&registered, 1)
+    }
+
+    /// A reader thread queues forwarded requests for a fixed pool of concurrent workers.
+    fn start_read_write(
+        &self,
+        handles: Vec<std::os::fd::OwnedFd>,
+        mut forwarded: std::os::unix::net::UnixStream,
+    ) -> io::Result<()> {
+        let handles = Arc::new(handles);
+        let (queue, queued) = std::sync::mpsc::sync_channel::<notify::Request>(READ_WRITE_QUEUE);
+        let queued = Arc::new(Mutex::new(queued));
+        let (ready, registered) =
+            std::sync::mpsc::sync_channel::<Result<(), String>>(READ_WRITE_WORKERS);
+        let mut started = Vec::with_capacity(READ_WRITE_WORKERS + 1);
+        for _ in 0..READ_WRITE_WORKERS {
+            let busy = Arc::new(Mutex::new(None));
+            let active = Arc::clone(&busy);
+            let handles = Arc::clone(&handles);
+            let queued = Arc::clone(&queued);
+            let ready = ready.clone();
+            let spawned = self.spawn("linux-native-policy", busy, move |state| {
+                let Execution::ReadWrite { private_tmp } = &state.execution else {
+                    return Err("read-write worker started in full mode".into());
+                };
+                // Each worker owns its umask and working directory for creations it performs.
+                let registered = notify::checked(unsafe { libc::unshare(libc::CLONE_FS) })
+                    .map_err(Box::<dyn std::error::Error>::from)
+                    .and_then(|_| Ok(fault::at("worker-registration")?));
+                if let Err(error) = registered {
+                    let _ = ready.send(Err(error.to_string()));
+                    return Err(error);
+                }
+                ready.send(Ok(()))?;
+                drop(ready);
+                let listener = handles[0].as_raw_fd();
+                let root = handles[1].as_raw_fd();
+                loop {
+                    let next = queued
+                        .lock()
+                        .map_err(|error| io::Error::other(error.to_string()))?
+                        .recv_timeout(WATCH_INTERVAL);
+                    let request = match next {
+                        Ok(request) => request,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    let _active = ActiveRequest::begin(Arc::clone(&active))?;
+                    if state.stopped.load(Ordering::Acquire) {
+                        // Drain the queue: a stopping monitor refuses what it no longer serves.
+                        let _ = notify::reply(listener, request.id, libc::EACCES);
+                        continue;
+                    }
+                    let _ = dispatch_forwarded_request(
+                        broker::EntryExecution::ReadWritePrivateTmp(private_tmp),
+                        &state.resolver,
+                        &state.engine,
+                        &state.recorder,
+                        &state.governed,
+                        root,
+                        listener,
+                        Some(&state.cache),
+                        request,
+                    )?;
+                }
+                Ok(())
+            });
+            match spawned {
+                Ok(worker) => started.push(worker),
+                Err(error) => {
+                    self.0.stopped.store(true, Ordering::Release);
+                    drop(queue);
+                    self.adopt(started)?;
+                    return Err(error);
+                }
+            }
+        }
+        drop(ready);
+        let ready_count = started.len();
+        let reader = self.spawn(
+            "linux-native-reader",
+            Arc::new(Mutex::new(None)),
+            move |state| {
+                // Dropping the queue on return lets the workers drain and exit.
+                let queue = queue;
+                while !state.stopped.load(Ordering::Acquire) {
+                    let request = match notify::receive_forwarded(&mut forwarded) {
+                        Ok(request) => request,
+                        Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
+                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+                        Err(error) => return Err(error.into()),
+                    };
+                    let mut pending = request;
+                    loop {
+                        match queue.try_send(pending) {
+                            Ok(()) => break,
+                            Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                                if state.stopped.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
+                                pending = returned;
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
+        let reader = match reader {
+            Ok(reader) => reader,
             Err(error) => {
                 self.0.stopped.store(true, Ordering::Release);
-                let detail = self
-                    .0
-                    .fatal_reason
-                    .get()
-                    .map(String::as_str)
-                    .unwrap_or("worker exited before reporting status");
-                return Err(io::Error::other(format!(
-                    "native worker registration failed: {detail} ({error})"
-                )));
+                self.adopt(started)?;
+                return Err(error);
             }
+        };
+        started.push(reader);
+        self.adopt(started)?;
+        self.await_ready(&registered, ready_count)
+    }
+
+    pub(crate) fn register(&self, mut control: std::os::unix::net::UnixStream) -> io::Result<()> {
+        control.set_read_timeout(Some(REQUEST_DEADLINE))?;
+        control.set_write_timeout(Some(REQUEST_DEADLINE))?;
+        fault::at("registration")?;
+        if self.0.stopped.load(Ordering::Acquire) {
+            return Err(io::Error::other("native monitor stopped"));
+        }
+        let mut header = [0_u8; 8];
+        control.read_exact(&mut header).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(
+                    error.kind(),
+                    "trampoline closed native filesystem handoff before registration \
+                     (ensure strands-box-contain-trampoline is built with \
+                     `native-filesystem-policy`)",
+                )
+            } else {
+                error
+            }
+        })?;
+        if header != *b"BOXFS\0\x02\0" {
+            return Err(io::Error::other(
+                "unsupported native filesystem handoff version",
+            ));
+        }
+        let mut handles = notify::receive_handles(&control, 3)?;
+        let mut closed = [0_u8; 1];
+        control.read_exact(&mut closed)?;
+        notify::validate_registration(&header, &handles, closed[0])?;
+        let forwarded = std::os::unix::net::UnixStream::from(
+            handles.pop().expect("validated forwarding handle"),
+        );
+        forwarded.set_read_timeout(Some(REQUEST_DEADLINE))?;
+        match &self.0.execution {
+            Execution::Full(_) => self.start_full(handles, forwarded)?,
+            Execution::ReadWrite { .. } => self.start_read_write(handles, forwarded)?,
         }
         if self.0.stopped.load(Ordering::Acquire) {
             return Err(io::Error::other("native monitor stopped"));
@@ -391,10 +625,23 @@ pub(crate) fn selected(record: &crate::record::config::Record) -> bool {
     )
 }
 
+/// Check every kernel primitive the broker uses before any Box state exists.
+///
+/// | Probe | Needs |
+/// | --- | --- |
+/// | notification sizes | seccomp user notification |
+/// | `path_handles` | `SECCOMP_ADDFD_FLAG_SEND` (Linux 5.14) and `O_PATH` transfer |
+/// | `resolve_in_root` | `openat2(RESOLVE_IN_ROOT)` |
+/// | `process_memory` | `process_vm_readv` on descendants |
 pub(crate) fn preflight() -> Result<(), BoxError> {
     let mut sizes = [0_u16; 3];
     notify::checked(unsafe { libc::syscall(libc::SYS_seccomp, 3, 0, sizes.as_mut_ptr()) as i32 })
-        .map_err(failure)?;
+        .map_err(|error| {
+        failure(format!(
+            "seccomp user notification is unavailable (Linux 5.14 or later is required): \
+                 {error}"
+        ))
+    })?;
     if sizes != [80, 24, 64] {
         return Err(failure("unsupported Linux notification structure sizes"));
     }
@@ -408,6 +655,8 @@ pub(crate) fn preflight() -> Result<(), BoxError> {
             );
         }
     }
+    probe::resolve_in_root().map_err(failure)?;
+    probe::process_memory().map_err(failure)?;
     Ok(())
 }
 
@@ -438,7 +687,7 @@ mod tests {
             "stop-timeout-test",
             fixture.path(),
             fatal,
-            Some(EntryGuard::placeholder_for_test()),
+            Some(NativeMode::Full(EntryGuard::placeholder_for_test())),
         )
         .expect("start file monitor")
     }

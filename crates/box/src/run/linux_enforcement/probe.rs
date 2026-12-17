@@ -1,4 +1,4 @@
-//! Probe path-only descriptor transfer on the running kernel.
+//! Probe the kernel primitives the native broker needs on the running kernel.
 use super::notify;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -47,7 +47,19 @@ pub(super) fn path_handles() -> io::Result<bool> {
     let handles = notify::receive_handles(&receiver, 1)?;
     let listener = handles[0].as_raw_fd();
     let control = notify::receive(listener)?;
-    notify::inject(listener, control.id, readable.as_raw_fd(), true)?;
+    notify::inject(listener, control.id, readable.as_raw_fd(), true).map_err(|error| {
+        if error.raw_os_error() == Some(libc::EINVAL) {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "kernel lacks SECCOMP_ADDFD_FLAG_SEND for seccomp user notification \
+                     (Linux 5.14 or later is required): {error}"
+                ),
+            )
+        } else {
+            error
+        }
+    })?;
     let request = notify::receive(listener)?;
     let supported = match notify::inject(listener, request.id, path.as_raw_fd(), true) {
         Ok(_) => true,
@@ -86,6 +98,145 @@ pub(super) fn path_handles() -> io::Result<bool> {
         return Err(io::Error::other("path-only descriptor probe failed"));
     }
     Ok(supported)
+}
+
+/// Confirm that `openat2` resolves beneath a captured root with `RESOLVE_IN_ROOT`.
+pub(super) fn resolve_in_root() -> io::Result<()> {
+    const RESOLVE_NO_MAGICLINKS: u64 = 2;
+    const RESOLVE_IN_ROOT: u64 = 16;
+    // SAFETY: The literal path is NUL-terminated; checked rejects failure before OwnedFd owns it.
+    let root = unsafe {
+        OwnedFd::from_raw_fd(notify::checked(libc::open(
+            c"/".as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        ))?)
+    };
+    let how = [
+        (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+        0,
+        RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
+    ];
+    // SAFETY: The terminated path and the three-u64 open_how buffer stay live for this call.
+    let opened = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            c"/..".as_ptr(),
+            how.as_ptr(),
+            24,
+        )
+    } as i32;
+    let opened = notify::checked(opened).map_err(|error| {
+        let hint = match error.raw_os_error() {
+            Some(libc::ENOSYS) => "openat2 is unavailable (Linux 5.6 or later is required)",
+            Some(libc::EPERM) => "an outer seccomp policy refuses openat2",
+            Some(libc::E2BIG | libc::EINVAL) => "this kernel does not accept RESOLVE_IN_ROOT",
+            _ => "openat2(RESOLVE_IN_ROOT) failed",
+        };
+        io::Error::new(error.kind(), format!("{hint}: {error}"))
+    })?;
+    // SAFETY: The successful openat2 returned a fresh descriptor owned exactly once here.
+    let opened = unsafe { OwnedFd::from_raw_fd(opened) };
+    // SAFETY: Zero is valid for these integer-only output structures; both descriptors are live.
+    let (mut beneath, mut top) = unsafe { (std::mem::zeroed::<libc::stat>(), std::mem::zeroed()) };
+    notify::checked(unsafe { libc::fstat(opened.as_raw_fd(), &mut beneath) })?;
+    notify::checked(unsafe { libc::fstat(root.as_raw_fd(), &mut top) })?;
+    if (beneath.st_dev, beneath.st_ino) != (top.st_dev, top.st_ino) {
+        return Err(io::Error::other(
+            "openat2(RESOLVE_IN_ROOT) let `..` escape the captured root",
+        ));
+    }
+    Ok(())
+}
+
+/// Confirm that this process may read a descendant's memory with `process_vm_readv`.
+pub(super) fn process_memory() -> io::Result<()> {
+    static MARKER: [u8; 16] = *b"box-native-probe";
+    let mut ready = [-1; 2];
+    // SAFETY: `ready` holds space for both descriptors pipe2 returns.
+    notify::checked(unsafe { libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) })?;
+    // SAFETY: pipe2 succeeded, so each descriptor is fresh and owned exactly once here.
+    let (reader, writer) = unsafe {
+        (
+            OwnedFd::from_raw_fd(ready[0]),
+            OwnedFd::from_raw_fd(ready[1]),
+        )
+    };
+    let writer_fd = writer.as_raw_fd();
+    // SAFETY: The child only signals readiness and waits; it never returns into Rust code.
+    let pid = notify::checked(unsafe { libc::fork() })?;
+    if pid == 0 {
+        // SAFETY: These calls take scalars or a live one-byte buffer; the child ends by signal
+        // or _exit. A workload regains dumpability at exec, so the probe child does the same
+        // here instead of inheriting the trusted process's hardening. Closing every other
+        // inherited descriptor avoids holding sibling threads' pipes or sockets open until reap.
+        unsafe {
+            libc::alarm(5);
+            if writer_fd > 3 {
+                libc::syscall(libc::SYS_close_range, 3_u32, (writer_fd - 1) as u32, 0_u32);
+            }
+            libc::syscall(
+                libc::SYS_close_range,
+                (writer_fd.max(2) as u32).saturating_add(1),
+                u32::MAX,
+                0_u32,
+            );
+            if libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) != 0 {
+                libc::_exit(2);
+            }
+            let byte = 1_u8;
+            if libc::write(writer_fd, (&byte as *const u8).cast(), 1) != 1 {
+                libc::_exit(3);
+            }
+            libc::close(writer_fd);
+            loop {
+                libc::pause();
+            }
+        }
+    }
+    let child = Child(pid);
+    drop(writer);
+    let mut byte = 0_u8;
+    // SAFETY: `byte` is writable for the single byte requested; the reader stays owned.
+    if unsafe { libc::read(reader.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) } != 1 {
+        return Err(io::Error::other(
+            "process_vm_readv probe child did not start",
+        ));
+    }
+    let mut copied = [0_u8; 16];
+    let local = libc::iovec {
+        iov_base: copied.as_mut_ptr().cast(),
+        iov_len: copied.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: MARKER.as_ptr().cast_mut().cast(),
+        iov_len: MARKER.len(),
+    };
+    // SAFETY: The local vector spans writable bytes; the kernel validates the remote address.
+    let read = unsafe { libc::process_vm_readv(child.0, &local, 1, &remote, 1, 0) };
+    drop(child);
+    if read == -1 {
+        let error = io::Error::last_os_error();
+        let detail = if matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES)) {
+            let scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+                .map(|value| value.trim().to_string())
+                .unwrap_or_else(|_| "unknown".to_string());
+            format!(
+                "process_vm_readv cannot read a workload's path arguments: {error}; check \
+                 kernel.yama.ptrace_scope (currently {scope}; 0 or 1 is required) or an outer \
+                 seccomp policy that refuses process_vm_readv"
+            )
+        } else {
+            format!("process_vm_readv cannot read a workload's path arguments: {error}")
+        };
+        return Err(io::Error::new(error.kind(), detail));
+    }
+    if read != 16 || copied != MARKER {
+        return Err(io::Error::other(
+            "process_vm_readv returned different bytes than the probe child holds",
+        ));
+    }
+    Ok(())
 }
 
 unsafe fn child(socket: i32) -> ! {
@@ -252,6 +403,88 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+    #[test]
+    fn broker_primitive_probes_pass_and_name_the_refused_primitive() {
+        const REFUSED: &str = "BOX_NATIVE_PROBE_TEST_REFUSE_PRIMITIVE";
+        let refuse = |number: libc::c_long, errno: i32| {
+            let mut instructions = [
+                libc::sock_filter {
+                    code: 0x20,
+                    jt: 0,
+                    jf: 0,
+                    k: 0,
+                },
+                libc::sock_filter {
+                    code: 0x15,
+                    jt: 0,
+                    jf: 1,
+                    k: number as u32,
+                },
+                libc::sock_filter {
+                    code: 0x06,
+                    jt: 0,
+                    jf: 0,
+                    k: 0x00050000 | errno as u32,
+                },
+                libc::sock_filter {
+                    code: 0x06,
+                    jt: 0,
+                    jf: 0,
+                    k: 0x7fff0000,
+                },
+            ];
+            let filter = libc::sock_fprog {
+                len: instructions.len() as u16,
+                filter: instructions.as_mut_ptr(),
+            };
+            // SAFETY: This fresh test process owns the live filter array. prctl copies it synchronously.
+            unsafe {
+                assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+                assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, 2, &filter), 0);
+            }
+        };
+        match std::env::var(REFUSED).as_deref() {
+            Ok("process_vm_readv") => {
+                refuse(libc::SYS_process_vm_readv, libc::EPERM);
+                let error = super::process_memory().expect_err("a refused read must fail");
+                assert!(
+                    error.to_string().contains("kernel.yama.ptrace_scope"),
+                    "{error}"
+                );
+                return;
+            }
+            Ok("openat2") => {
+                refuse(libc::SYS_openat2, libc::ENOSYS);
+                let error = super::resolve_in_root().expect_err("a missing openat2 must fail");
+                assert!(
+                    error.to_string().contains("openat2 is unavailable"),
+                    "{error}"
+                );
+                return;
+            }
+            _ => {}
+        }
+        super::resolve_in_root().expect("openat2(RESOLVE_IN_ROOT) works on this kernel");
+        super::process_memory().expect("process_vm_readv reads a descendant on this kernel");
+        crate::run::native_enforcement::preflight().expect("native preflight passes");
+        let name = format!(
+            "{}::broker_primitive_probes_pass_and_name_the_refused_primitive",
+            module_path!().split_once("::").unwrap().1
+        );
+        for primitive in ["process_vm_readv", "openat2"] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .env(REFUSED, primitive)
+                .stdin(std::process::Stdio::null());
+            let output = super::bounded_output::bounded_output(command);
+            assert!(
+                output.status.success(),
+                "{primitive}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
     #[test]
     fn path_only_broker_delivery_preserves_policy_and_handle_restrictions() {

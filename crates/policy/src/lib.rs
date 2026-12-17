@@ -7,6 +7,7 @@ const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::Policy;
 
 mod adapters;
 mod address;
+mod budget;
 mod cap;
 mod catalog;
 mod check;
@@ -50,6 +51,7 @@ pub use adapters::script::{
 };
 #[cfg(feature = "shell-adapter")]
 pub use adapters::shell::ShellPolicyInterceptor;
+pub use budget::{CallBudget, RuntimeCacheGrant};
 pub use catalog::{
     CatalogRefusal, CatalogStage, CompleteCatalog, DiscoveryFailure, ListPage, MAXIMUM_LIST_BYTES,
     MAXIMUM_LIST_PAGES, McpServerKind, ServerDiscovery, ToolCatalogs,

@@ -1030,6 +1030,9 @@ impl SyscallPolicy {
             if self.native_filesystem {
                 // The notification filter must mediate this path-based call before it can run.
                 rules.insert(libc::SYS_truncate, Vec::new());
+                // A hard link names an existing object under a new path that path policy and
+                // first-access labels never judged, so the kernel refuses it with EPERM.
+                rules.remove(&libc::SYS_linkat);
             }
             rules
         };
@@ -2090,5 +2093,105 @@ mod tests {
                 .iter()
                 .any(|instruction| instruction.k == libc::SECCOMP_RET_USER_NOTIF)
         );
+    }
+
+    /// Run `linkat(source, destination)` in a child under the compiled permit filter.
+    #[cfg(feature = "native-filesystem-policy")]
+    fn link_under_permit_filter(native: bool) -> (i32, bool) {
+        let filters = SyscallPolicy::for_config(&Network::Blocked)
+            .with_native_filesystem(native)
+            .compile()
+            .expect("permit filter compiles");
+        let fixture = tempfile::tempdir().expect("link fixture");
+        let source = fixture.path().join("source");
+        let destination = fixture.path().join("alias");
+        std::fs::write(&source, b"linked").expect("seed source");
+        let source_c = std::ffi::CString::new(source.as_os_str().as_encoded_bytes()).unwrap();
+        let destination_c =
+            std::ffi::CString::new(destination.as_os_str().as_encoded_bytes()).unwrap();
+        let program = libc::sock_fprog {
+            len: u16::try_from(filters.permit.len()).expect("filter fits"),
+            filter: filters.permit.as_ptr().cast_mut().cast(),
+        };
+        // SAFETY: the child issues only raw syscalls on buffers allocated before fork and exits
+        // through `_exit`, so it touches no allocator or lock another thread may hold.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // SAFETY: see above; every pointer refers to memory that outlives these calls.
+            unsafe {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    libc::_exit(100);
+                }
+                if libc::syscall(libc::SYS_seccomp, 1, 0, &program) != 0 {
+                    libc::_exit(101);
+                }
+                let linked = libc::syscall(
+                    libc::SYS_linkat,
+                    libc::AT_FDCWD,
+                    source_c.as_ptr(),
+                    libc::AT_FDCWD,
+                    destination_c.as_ptr(),
+                    0,
+                );
+                libc::_exit(if linked == 0 {
+                    0
+                } else {
+                    *libc::__errno_location()
+                });
+            }
+        }
+        let mut status = 0;
+        // SAFETY: `pid` is this test's unreaped child and `status` is writable.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status), "child status {status}");
+        (libc::WEXITSTATUS(status), destination.exists())
+    }
+
+    #[cfg(feature = "native-filesystem-policy")]
+    #[test]
+    fn native_filesystem_permit_filter_refuses_hard_links_with_eperm() {
+        let (code, linked) = link_under_permit_filter(true);
+        assert_eq!(
+            code,
+            libc::EPERM,
+            "native policy must refuse linkat with EPERM"
+        );
+        assert!(!linked, "a refused hard link must not create its alias");
+    }
+
+    #[cfg(feature = "native-filesystem-policy")]
+    #[test]
+    fn permit_filter_keeps_hard_links_without_native_filesystem_policy() {
+        let (code, linked) = link_under_permit_filter(false);
+        assert_eq!(code, 0, "linkat stays permitted without native policy");
+        assert!(linked, "a permitted hard link creates its alias");
+    }
+
+    #[cfg(feature = "native-filesystem-policy")]
+    #[test]
+    fn native_filesystem_permit_rules_drop_only_linkat() {
+        let base = build_permit_rules(WORKLOAD_PERMITTED, true).expect("permit table");
+        assert!(base.contains_key(&libc::SYS_linkat));
+        let mut native = base.clone();
+        native.insert(libc::SYS_truncate, Vec::new());
+        native.remove(&libc::SYS_linkat);
+        let compiled = |rules| {
+            compile_filter(
+                rules,
+                SeccompAction::Errno(libc::EPERM as u32),
+                SeccompAction::Allow,
+            )
+            .expect("compile")
+        };
+        let filters = SyscallPolicy::for_config(&Network::Blocked)
+            .with_native_filesystem(true)
+            .compile()
+            .expect("native filters");
+        assert_eq!(filters.permit, compiled(native));
+        let plain = SyscallPolicy::for_config(&Network::Blocked)
+            .compile()
+            .expect("plain filters");
+        assert_eq!(plain.permit, compiled(base));
     }
 }
