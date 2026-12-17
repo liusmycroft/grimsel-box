@@ -4,11 +4,19 @@
 #
 # Layout produced inside <output-dir>:
 #   bin/strands-box
-#   bin/strands-box-contain-trampoline   (optional Linux helper, included when present)
+#   bin/strands-box-contain-trampoline   (Linux helper; required for Linux bundles built from a
+#                                         build output directory, see "Linux helper consistency")
 #   bin/strands-box-sock-alias           (optional Linux helper, included when present)
 #   launchers/run-paseo-in-grimsel-box.sh
 #   configs/*.toml
 #   runtime-manifest.json                (schema_version: 1)
+#
+# Linux helper consistency: `strands-box` and `strands-box-contain-trampoline` verify each other at
+# startup, so a Linux bundle must ship both from the same build output directory. When the binaries
+# come from `--bin-dir` or an auto-discovered cargo `target/{release,debug}` directory, the
+# trampoline must exist there, be a regular executable file, and sit beside `strands-box`. The same
+# build directory must hold every helper that is copied. Pass `--require-linux-helpers` to apply
+# these checks to `--strands-box-bin` as well.
 
 set -euo pipefail
 
@@ -32,6 +40,9 @@ Options:
   --version <version>       Bundle version string (default: read from Cargo.toml or 0.1.0-dev)
   --bin-dir <dir>           Directory containing strands-box and optional Linux helper binaries
   --strands-box-bin <path>  Explicit path to strands-box binary
+  --require-linux-helpers   For Linux bundles, require strands-box-contain-trampoline beside
+                            strands-box even with --strands-box-bin (always on for --bin-dir
+                            and auto-discovered cargo target directories)
   --os <os>                 Override OS identifier (default: linux | darwin)
   --arch <arch>             Override architecture identifier (default: x86_64 | arm64)
   --force                   Replace --output-dir if it already exists
@@ -90,6 +101,8 @@ STRANDS_BOX_BIN=""
 TARGET_OS=""
 TARGET_ARCH=""
 FORCE=0
+REQUIRE_LINUX_HELPERS=0
+BIN_DIR_FROM_BUILD=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -156,6 +169,10 @@ while [[ $# -gt 0 ]]; do
       TARGET_ARCH="${1#*=}"
       shift
       ;;
+    --require-linux-helpers)
+      REQUIRE_LINUX_HELPERS=1
+      shift
+      ;;
     --force)
       FORCE=1
       shift
@@ -184,11 +201,17 @@ if [[ -z "${OUTPUT_DIR}" ]]; then
 fi
 
 # Resolve strands-box binary & sibling helper directory.
+# `BIN_DIR_FROM_BUILD=1` marks a directory that holds one build's outputs (`--bin-dir` or a cargo
+# target directory), where Linux helper presence is mandatory.
 if [[ -n "${STRANDS_BOX_BIN}" ]]; then
   [[ -x "${STRANDS_BOX_BIN}" ]] || die "--strands-box-bin is not executable: ${STRANDS_BOX_BIN}"
+  if [[ -n "${BIN_DIR}" ]]; then
+    BIN_DIR_FROM_BUILD=1
+  fi
   [[ -n "${BIN_DIR}" ]] || BIN_DIR="$(cd -P "$(dirname "${STRANDS_BOX_BIN}")" && pwd -P)"
 elif [[ -n "${BIN_DIR}" ]]; then
   STRANDS_BOX_BIN="${BIN_DIR}/strands-box"
+  BIN_DIR_FROM_BUILD=1
   [[ -x "${STRANDS_BOX_BIN}" ]] || die "strands-box not found or not executable in --bin-dir: ${STRANDS_BOX_BIN}"
 elif [[ -n "${GRIMSEL_BOX_BIN-}" && -x "${GRIMSEL_BOX_BIN}" ]]; then
   STRANDS_BOX_BIN="${GRIMSEL_BOX_BIN}"
@@ -196,11 +219,28 @@ elif [[ -n "${GRIMSEL_BOX_BIN-}" && -x "${GRIMSEL_BOX_BIN}" ]]; then
 elif [[ -n "${REPO_ROOT}" && -x "${REPO_ROOT}/target/release/strands-box" ]]; then
   BIN_DIR="${REPO_ROOT}/target/release"
   STRANDS_BOX_BIN="${BIN_DIR}/strands-box"
+  BIN_DIR_FROM_BUILD=1
 elif [[ -n "${REPO_ROOT}" && -x "${REPO_ROOT}/target/debug/strands-box" ]]; then
   BIN_DIR="${REPO_ROOT}/target/debug"
   STRANDS_BOX_BIN="${BIN_DIR}/strands-box"
+  BIN_DIR_FROM_BUILD=1
 else
   die "strands-box binary not found; pass --strands-box-bin or --bin-dir (or build with cargo build --release -p strands-box)"
+fi
+
+# Linux helper consistency: strands-box and its containment trampoline must come from the same
+# build output directory and both be present, regular, executable files.
+if [[ "${TARGET_OS}" == "linux" && ( "${BIN_DIR_FROM_BUILD}" -eq 1 || "${REQUIRE_LINUX_HELPERS}" -eq 1 ) ]]; then
+  [[ -d "${BIN_DIR}" ]] || die "build output directory does not exist: ${BIN_DIR}"
+  CANON_BIN_DIR="$(cd -P "${BIN_DIR}" && pwd -P)"
+  CANON_BOX_DIR="$(cd -P "$(dirname "${STRANDS_BOX_BIN}")" && pwd -P)"
+  if [[ "${CANON_BIN_DIR}" != "${CANON_BOX_DIR}" ]]; then
+    die "strands-box (${STRANDS_BOX_BIN}) and the Linux helper directory (${BIN_DIR}) come from different build output directories"
+  fi
+  TRAMPOLINE_SRC="${CANON_BIN_DIR}/strands-box-contain-trampoline"
+  [[ -e "${TRAMPOLINE_SRC}" ]] || die "Linux bundle requires strands-box-contain-trampoline beside strands-box in ${CANON_BIN_DIR} (build with: cargo build --locked --release -p strands-box -p strands-box-containment)"
+  [[ -f "${TRAMPOLINE_SRC}" && ! -L "${TRAMPOLINE_SRC}" ]] || die "strands-box-contain-trampoline must be a regular file (not a symlink): ${TRAMPOLINE_SRC}"
+  [[ -x "${TRAMPOLINE_SRC}" ]] || die "strands-box-contain-trampoline is not executable: ${TRAMPOLINE_SRC}"
 fi
 
 WRAPPER_SRC="${PASEO_DIR}/wrappers/run-paseo-in-grimsel-box.sh"
@@ -231,6 +271,19 @@ for helper in strands-box-contain-trampoline strands-box-sock-alias; do
     INCLUDED_HELPERS+=("${helper}")
   fi
 done
+
+# Verify the packaged Linux bundle: every required helper is present, executable, and
+# byte-identical to the build output it was copied from.
+if [[ "${TARGET_OS}" == "linux" && ( "${BIN_DIR_FROM_BUILD}" -eq 1 || "${REQUIRE_LINUX_HELPERS}" -eq 1 ) ]]; then
+  for packaged in strands-box strands-box-contain-trampoline; do
+    [[ -f "${OUTPUT_DIR}/bin/${packaged}" && -x "${OUTPUT_DIR}/bin/${packaged}" ]] \
+      || die "packaged ${packaged} is missing or not executable in ${OUTPUT_DIR}/bin"
+  done
+  cmp -s "${STRANDS_BOX_BIN}" "${OUTPUT_DIR}/bin/strands-box" \
+    || die "packaged strands-box differs from its build output: ${STRANDS_BOX_BIN}"
+  cmp -s "${TRAMPOLINE_SRC}" "${OUTPUT_DIR}/bin/strands-box-contain-trampoline" \
+    || die "packaged strands-box-contain-trampoline differs from its build output: ${TRAMPOLINE_SRC}"
+fi
 
 # Copy launcher wrapper script.
 cp -f "${WRAPPER_SRC}" "${OUTPUT_DIR}/launchers/run-paseo-in-grimsel-box.sh"

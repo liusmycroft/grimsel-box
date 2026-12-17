@@ -47,7 +47,12 @@ COPY grimsel-box/Cargo.toml grimsel-box/Cargo.lock grimsel-box/rust-toolchain.to
 COPY grimsel-box/crates /src/grimsel-box/crates
 
 WORKDIR /src/grimsel-box
-RUN cargo build --locked --release -p strands-box -p strands-box-containment
+# Compile the Linux native filesystem policy adapter into the image binaries. It stays disabled
+# at runtime until `native-filesystem-policy = true` is set in the box configuration.
+# The feature's C guard API is built with the `build-essential` toolchain installed above
+# (cc/ar plus libc and Linux kernel headers); no clang BPF toolchain or libbpf is required.
+RUN cargo build --locked --release -p strands-box -p strands-box-containment \
+    --features strands-box/native-filesystem-policy
 
 # Stage regular, independent executable copies (nlink == 1, non-symlink) for installation.rs
 # and trampoline.rs integrity verification.

@@ -144,24 +144,28 @@ jobs:
             manifest_os: linux
             manifest_arch: x86_64
             build_containment: true
+            cargo_features: "--features strands-box/native-filesystem-policy"
           - platform: linux-aarch64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             manifest_os: linux
             manifest_arch: arm64
             build_containment: true
+            cargo_features: "--features strands-box/native-filesystem-policy"
           - platform: macos-x86_64
             os: macos-14
             target: x86_64-apple-darwin
             manifest_os: darwin
             manifest_arch: x86_64
             build_containment: false
+            cargo_features: ""
           - platform: macos-aarch64
             os: macos-14
             target: aarch64-apple-darwin
             manifest_os: darwin
             manifest_arch: arm64
             build_containment: false
+            cargo_features: ""
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout grimsel-box
@@ -189,10 +193,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Linux bundles compile the native filesystem policy adapter in; it stays disabled at
+          # runtime until `[experimental-features] native-filesystem-policy = true` is set.
+          # macOS targets keep their original feature set (`cargo_features` is empty there).
           if [[ "${{ matrix.build_containment }}" == "true" ]]; then
-            cargo build --locked --release -p strands-box -p strands-box-containment --target "${{ matrix.target }}"
+            cargo build --locked --release -p strands-box -p strands-box-containment ${{ matrix.cargo_features }} --target "${{ matrix.target }}"
           else
-            cargo build --locked --release -p strands-box --target "${{ matrix.target }}"
+            cargo build --locked --release -p strands-box ${{ matrix.cargo_features }} --target "${{ matrix.target }}"
           fi
 
       - name: Package Grimsel Box Runtime bundle via package_runtime.sh

@@ -60,6 +60,9 @@ services:
     user: "10001:10001"
     working_dir: /workspace
     security_opt:
+      # 可选：把下一行的 seccomp:unconfined 换成最小化配置
+      #   - seccomp:./seccomp-grimsel-box.json
+      # （路径相对本 compose 文件；详见 deploy/openhands/README.md）。
       - seccomp:unconfined
       - apparmor:unconfined
       - systempaths=unconfined
