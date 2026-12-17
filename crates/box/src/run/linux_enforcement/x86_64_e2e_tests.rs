@@ -967,6 +967,7 @@ when temporal {
                                     errors,
                                     taint_version: None,
                                     delegation_task_id: None,
+                                    ro_runtime_cacheable: false,
                                 };
                                 (
                                     "200 OK",
