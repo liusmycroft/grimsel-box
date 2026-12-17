@@ -231,34 +231,45 @@ impl Drop for InFlightReservation<'_> {
 }
 
 /// Monotonic policy generations observed from decisions and heartbeats.
+///
+/// Stored as `generation + 1` so `0` represents "not yet observed" while a server's initial
+/// generation `0` is recorded as `Some(0)` and still invalidated when generation advances to `1`.
 #[derive(Default)]
 struct PolicyGenerations {
-    /// Latest generation returned by `/v1/decide`, reported back on heartbeats.
+    /// Latest generation returned by `/v1/decide` (encoded as `generation + 1`), reported back on
+    /// heartbeats.
     evaluated: AtomicU64,
-    /// Latest generation returned by either `/v1/decide` or `/v1/agents/heartbeat`.
+    /// Latest generation returned by either `/v1/decide` or `/v1/agents/heartbeat` (encoded as
+    /// `generation + 1`).
     server: AtomicU64,
 }
 
 impl PolicyGenerations {
+    fn encode(generation: u64) -> u64 {
+        generation.saturating_add(1)
+    }
+
+    fn decode(encoded: u64) -> Option<u64> {
+        encoded.checked_sub(1)
+    }
+
     fn record_decision(&self, generation: u64) {
-        if generation > 0 {
-            self.evaluated.fetch_max(generation, Ordering::AcqRel);
-            self.server.fetch_max(generation, Ordering::AcqRel);
-        }
+        let encoded = Self::encode(generation);
+        self.evaluated.fetch_max(encoded, Ordering::AcqRel);
+        self.server.fetch_max(encoded, Ordering::AcqRel);
     }
 
     fn record_server(&self, generation: u64) {
-        if generation > 0 {
-            self.server.fetch_max(generation, Ordering::AcqRel);
-        }
+        self.server
+            .fetch_max(Self::encode(generation), Ordering::AcqRel);
     }
 
     fn evaluated(&self) -> Option<u64> {
-        Some(self.evaluated.load(Ordering::Acquire)).filter(|generation| *generation > 0)
+        Self::decode(self.evaluated.load(Ordering::Acquire))
     }
 
     fn server(&self) -> Option<u64> {
-        Some(self.server.load(Ordering::Acquire)).filter(|generation| *generation > 0)
+        Self::decode(self.server.load(Ordering::Acquire))
     }
 }
 
@@ -3026,5 +3037,26 @@ pub(crate) mod tests {
         assert!(!roomy.timed_out());
         drop(roomy);
         engine.shutdown_remote();
+    }
+
+    #[test]
+    fn policy_generations_distinguish_unset_from_initial_generation_zero() {
+        let gens = PolicyGenerations::default();
+        assert_eq!(gens.evaluated(), None);
+        assert_eq!(gens.server(), None);
+
+        // Server initial boot generation is 0; recording it must transition from None to Some(0).
+        gens.record_decision(0);
+        assert_eq!(gens.evaluated(), Some(0));
+        assert_eq!(gens.server(), Some(0));
+
+        // Heartbeat reporting generation 1 must advance server() monotonically.
+        gens.record_server(1);
+        assert_eq!(gens.evaluated(), Some(0));
+        assert_eq!(gens.server(), Some(1));
+
+        // Lower generations never regress monotonic state.
+        gens.record_server(0);
+        assert_eq!(gens.server(), Some(1));
     }
 }
