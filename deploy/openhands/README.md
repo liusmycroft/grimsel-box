@@ -144,6 +144,24 @@ kubectl -n grimsel-sandboxes create secret generic grimsel-sandbox \
 kubectl -n grimsel-sandboxes create --dry-run=server -f k8s-sandbox-spec.yaml
 ```
 
+### 可选：原生文件策略与最小化 `Localhost` seccomp 配置
+
+镜像与发行产物缺省编入 `native-filesystem-policy` Cargo 特性，但运行时缺省关闭。在 `/etc/grimsel-box/<agent>.toml` 的 `[grimsel]` 之前取消注释即可开启（`configs/*.toml` 中已提供注释示例）：
+
+```toml
+[experimental-features]
+native-filesystem-policy = true
+native-filesystem-mode = "read-write"
+```
+
+`read-write` 模式不依赖 BPF LSM、BTF、`CAP_BPF` 与 `CAP_PERFMON`（Linux 5.15 LTS 起），可直接用于 `capabilities.drop: ["ALL"]` 与 `hostUsers: false` 的 Pod；宿主绑定路径（如 `/workspace`）上的删除与改名会被拒绝，沙箱私有 `/tmp` 内的删除与改名可用。`full` 模式需要 `CAP_BPF` 与 `CAP_PERFMON`，容器与 K8s 部署不应开启。
+
+将外层 `Unconfined` seccomp 收紧为 `deploy/openhands/seccomp-grimsel-box.json`：
+
+- Docker / Compose：`docker run --security-opt seccomp=/absolute/path/seccomp-grimsel-box.json ...`，或在 `docker-compose.example.yml` 中把 `seccomp:unconfined` 换成 `seccomp:./seccomp-grimsel-box.json`。`grimsel-docker-proxy` 的 `INJECT_SECURITY_OPT` 以逗号分隔，无法携带 JSON 内容，经代理动态创建的沙箱继续使用 `seccomp=unconfined`。
+- Kubernetes：把文件放到每个节点的 `/var/lib/kubelet/seccomp/profiles/seccomp-grimsel-box.json`，再把 `k8s-sandbox-spec.yaml` 中的 `seccompProfile` 改为 `type: Localhost` 与 `localhostProfile: profiles/seccomp-grimsel-box.json`（模板内有逐步注释）。`examples/cloud-deployments/eks/run.py` 的准入校验目前只接受 `Unconfined`，切换前需同步放宽。
+- 校验：`python3 -m json.tool deploy/openhands/seccomp-grimsel-box.json` 与 `python3 deploy/openhands/test_seccomp_profile.py`。
+
 ## 6. 在 OpenHands 中配置 ACP 预设与常用变量
 
 建议在 OpenHands 中新增三个专用 ACP Profile，保留原有默认 Profile 以便随时切换：

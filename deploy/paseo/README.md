@@ -20,7 +20,8 @@ The Grimsel plugin is optional in Paseo: standard Paseo providers (`claude`, `co
 1. **Build and package the Grimsel runtime bundle** (from the `grimsel-box/` repository root):
 
 ```bash
-cargo build --locked --release -p strands-box -p strands-box-containment
+cargo build --locked --release -p strands-box -p strands-box-containment \
+  --features strands-box/native-filesystem-policy   # Linux only; runtime stays disabled by default
 
 ./deploy/paseo/scripts/package_runtime.sh \
   --output-dir ~/.grimsel/runtimes/0.1.0 \
@@ -67,6 +68,18 @@ run-paseo-in-grimsel-box.sh \
 **Platform notes**:
 - **Linux**: Uses private namespaces and seccomp-BPF (requires unprivileged user namespaces enabled on the host).
 - **macOS (Apple silicon)**: Uses Seatbelt sandboxing and portable Bash 3.2+ path handling.
+
+**Native filesystem policy (Linux)**: Linux runtime bundles are built with the `native-filesystem-policy` Cargo feature, disabled until a template enables it. Add this table to a provider template under `configs/` (the wrapper copies the `[experimental-features]` table verbatim, including `native-filesystem-mode`):
+
+```toml
+[experimental-features]
+native-filesystem-policy = true
+native-filesystem-mode = "read-write"   # or "full" (needs BPF LSM, BTF, CAP_BPF and CAP_PERFMON)
+```
+
+When the template enables `native-filesystem-policy` with `native-filesystem-mode = "read-write"` on Linux, the wrapper sets the workload's `TMPDIR` to `/tmp` (the sandbox's private `tmpfs`, where native deletes and renames work) and does not grant the per-agent host temporary directory. Every other configuration keeps the host-bound `TMPDIR`. Set `GIT_OPTIONAL_LOCKS=0` and `PYTHONDONTWRITEBYTECODE=1` for tools that would otherwise rename files in the workspace. See `docs/user/native-filesystem-policy.md` for the mode semantics.
+
+`package_runtime.sh` on Linux requires `strands-box` and `strands-box-contain-trampoline` from the same build output directory (`--bin-dir` or `target/{release,debug}`) and fails when the trampoline is missing, not executable, a symlink, or from a different directory. Pass `--require-linux-helpers` to apply the same checks to `--strands-box-bin`.
 
 ## Common Environment Variables
 

@@ -11,6 +11,22 @@
 name = "oh-codex"
 box_dir = "/tmp/grimsel-box-state/oh-codex"
 
+# Optional: native filesystem policy (Linux x86-64 / ARM64; the image is built with the
+# `native-filesystem-policy` Cargo feature, it stays disabled until enabled here).
+# `read-write` mode needs no BPF LSM, BTF, CAP_BPF or CAP_PERFMON (Linux 5.15 LTS or later), so it
+# works under `capabilities.drop: [ALL]` and `hostUsers: false`. Unix deletes and renames inside the
+# sandbox's private `/tmp` are served natively; deletes and renames on host-bound paths such as
+# `/workspace` are refused. Uncomment to enable (the table must come before `[grimsel]`):
+#
+# [experimental-features]
+# native-filesystem-policy = true
+# native-filesystem-mode = "read-write"   # "full" (default) additionally needs BPF LSM + CAP_BPF/CAP_PERFMON
+#
+# Pair with the minimal container seccomp profile `deploy/openhands/seccomp-grimsel-box.json`
+# (Docker `--security-opt seccomp=<file>` or Kubernetes `seccompProfile.type: Localhost`).
+# The default policy.dw only reads `~`, `~/proj` and `/workspace`; update the Grimsel policy so
+# system libraries under `/usr/lib`, `/lib`, `/etc` stay readable once native checks are on.
+
 [grimsel]
 url = "http://127.0.0.1:8080"
 agent_id = "oh-codex"

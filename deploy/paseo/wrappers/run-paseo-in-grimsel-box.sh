@@ -1024,14 +1024,57 @@ fi
 
 # ---- 9. Provider-specific runtime setup & temp-path mounting ----
 
+# Read the last effective value assigned to `key` in the base template's
+# `[experimental-features]` table (quotes and trailing comments removed).
+exp_feature_value() {
+  local want="$1"
+  local line trimmed val re result=""
+  [[ "${#EXP_FEATURES_LINES[@]}" -gt 0 ]] || return 1
+  re="^${want}[[:space:]]*=[[:space:]]*(.*)$"
+  for line in "${EXP_FEATURES_LINES[@]}"; do
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    if [[ "${trimmed}" =~ ${re} ]]; then
+      val="${BASH_REMATCH[1]}"
+      if [[ "${val}" =~ ^\"([^\"]*)\" ]]; then
+        result="${BASH_REMATCH[1]}"
+      elif [[ "${val}" =~ ^\'([^\']*)\' ]]; then
+        result="${BASH_REMATCH[1]}"
+      elif [[ "${val}" =~ ^([^[:space:]#]+) ]]; then
+        result="${BASH_REMATCH[1]}"
+      else
+        result=""
+      fi
+    fi
+  done
+  [[ -n "${result}" ]] || return 1
+  printf '%s' "${result}"
+}
+
+# On Linux with native filesystem policy in `read-write` mode, deletes and renames are served
+# without BPF LSM only inside Box's own private `tmpfs` `/tmp`. A host-bound TMPDIR would make
+# those operations hard-refuse, so the workload's TMPDIR switches to that private `/tmp` and the
+# host-bound per-agent temp directory is not granted. Every other configuration keeps the
+# host-bound TMPDIR below.
+NATIVE_FS_PRIVATE_TMP=0
+if [[ "$(uname -s)" == "Linux" ]]; then
+  if [[ "$(exp_feature_value "native-filesystem-policy" || true)" == "true" \
+    && "$(exp_feature_value "native-filesystem-mode" || true)" == "read-write" ]]; then
+    NATIVE_FS_PRIVATE_TMP=1
+  fi
+fi
+
 # Always mount isolated per-agent HOME and TMPDIR (read+write, noexec enforced by strands-box).
 add_fs_entry "read" "${CANON_AGENT_HOME}" "strict"
 add_fs_entry "write" "${CANON_AGENT_HOME}" "strict"
-add_fs_entry "read" "${CANON_AGENT_TMP_DIR}" "strict"
-add_fs_entry "write" "${CANON_AGENT_TMP_DIR}" "strict"
-
 env_set "HOME" "${CANON_AGENT_HOME}"
-env_set "TMPDIR" "${CANON_AGENT_TMP_DIR}"
+if [[ "${NATIVE_FS_PRIVATE_TMP}" -eq 1 ]]; then
+  WORKLOAD_TMP_DIR="/tmp"
+else
+  WORKLOAD_TMP_DIR="${CANON_AGENT_TMP_DIR}"
+  add_fs_entry "read" "${CANON_AGENT_TMP_DIR}" "strict"
+  add_fs_entry "write" "${CANON_AGENT_TMP_DIR}" "strict"
+fi
+env_set "TMPDIR" "${WORKLOAD_TMP_DIR}"
 
 CMD_ARRAY=("${EFFECTIVE_CMD}")
 NEED_INGRESS=0
@@ -1079,7 +1122,7 @@ if [[ "${KIND}" == "agent" ]]; then
       mkdir -p "${CANON_AGENT_HOME}/.claude"
       chmod 700 "${CANON_AGENT_HOME}/.claude"
       env_set "CLAUDE_CONFIG_DIR" "${CANON_AGENT_HOME}/.claude"
-      CLAUDE_TMP_EFFECTIVE="${CANON_AGENT_TMP_DIR}"
+      CLAUDE_TMP_EFFECTIVE="${WORKLOAD_TMP_DIR}"
       if has_non_empty_value "${CLAUDE_CODE_TMPDIR-}" && [[ "${CLAUDE_CODE_TMPDIR}" == /* && -d "${CLAUDE_CODE_TMPDIR}" ]]; then
         if is_safe_grant_path "${CLAUDE_CODE_TMPDIR}"; then
           CLAUDE_TMP_EFFECTIVE="$(canon_path "${CLAUDE_CODE_TMPDIR}")"

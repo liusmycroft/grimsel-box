@@ -323,6 +323,7 @@ Native filesystem policy checks require a compatible, signed build and explicit 
 ```toml
 [experimental-features]
 native-filesystem-policy = true
+native-filesystem-mode = "read-write"
 ```
 
 The default is `false`. Unknown feature names are errors.
@@ -330,10 +331,22 @@ Signed macOS releases include the adapter, but leave it disabled until you selec
 An unsupported build refuses `true` before the workload starts.
 See [native filesystem policy](native-filesystem-policy.md) for build requirements, coverage, and recovery behavior.
 
+`native-filesystem-mode` selects the Linux filesystem mode and accepts two values:
+
+| Value | Meaning |
+| --- | --- |
+| `"full"` | The default when `native-filesystem-policy` is `true` and the key is omitted. Delete and rename on host-bound paths use the BPF guard, which needs an active BPF LSM, BPF type information, `CAP_BPF`, and `CAP_PERFMON`. Startup stops if the guard cannot load; Box never falls back to `"read-write"`. |
+| `"read-write"` | Reads, writes, creation, truncation, directory creation, and symbolic-link creation run without BPF LSM, BTF, or capabilities on Linux 5.15 LTS or later. Delete and rename succeed only in the sandbox's private `/tmp` and are refused on host-bound paths. A configuration that selects it requires record version 46. |
+
+The key requires `native-filesystem-policy = true`. Setting `native-filesystem-mode` while the policy setting is absent or `false`,
+or setting any other value, is a configuration error. Omitting the key keeps every existing configuration unchanged.
+[Native filesystem policy](native-filesystem-policy.md#choose-the-linux-filesystem-mode) describes the kernel matrix,
+the private `/tmp`, tool compatibility settings, and the container seccomp profile.
+
 On Linux, startup can report `this kernel cannot transfer O_PATH handles; path-only opens are refused`.
 `O_PATH` handles identify a file or directory without granting content access.
 This warning disables path-only opens. Other supported native operations remain available.
-See [Linux coverage and limits](native-filesystem-policy.md#linux-arm64) for the probe and its failure behavior.
+See [Linux coverage and limits](native-filesystem-policy.md#linux-arm64-and-x86-64) for the probe and its failure behavior.
 
 `tool-grammars = true` turns on [tool grammars](#toolnamegrammar), which are experimental and off
 by default.

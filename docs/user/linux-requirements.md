@@ -211,6 +211,7 @@ When Box runs inside a container, the container's own seccomp and AppArmor polic
 They must permit the system calls Box uses to create its namespaces and file system, including `unshare`, `mount`, `umount2`, and `pivot_root`.
 Container rules that hide paths under `/proc` or mount them read-only can also prevent Box from mounting its own process file system.
 Check these restrictions inside the deployed container, not only in its image definition.
+The [minimal `Localhost` seccomp profile](native-filesystem-policy.md#container-seccomp-profile) for Docker and Kubernetes permits these calls without leaving the container unconfined.
 Box's workload policy does not grant these operating system permissions.
 The [Amazon Elastic Kubernetes Service (Amazon EKS) example's container settings](./tutorials/eks.md#cluster-baseline) show one tested configuration.
 Those settings are not minimum permissions for every container runtime.

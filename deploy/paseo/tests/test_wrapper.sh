@@ -1037,5 +1037,187 @@ expect_fail "missing explicit GRIMSEL_BOX_RUNTIME_MANIFEST rejected with exit 66
   env GRIMSEL_BOX_RUNTIME_MANIFEST="${TEST_ROOT}/no-such-manifest.json" "${WRAPPER}" \
   --provider grimsel-claude --cwd "${DEFAULT_WS}" --agent-id m-fail-1 -- /bin/sh
 
+# ---- Section 13: Linux native filesystem policy `read-write` mode switches TMPDIR to private /tmp ----
+
+# Build a template directory whose claude.toml carries the given [experimental-features] body.
+make_native_fs_templates() {
+  local dest="$1"
+  local body="$2"
+  rm -rf "${dest}"
+  cp -R "${PASEO_DIR}/configs" "${dest}"
+  printf '\n[experimental-features]\n%s\n' "${body}" >> "${dest}/claude.toml"
+}
+
+# Run the wrapper against a template dir and capture the stub's view.
+run_native_fs_case() {
+  local label="$1"
+  local tpl_dir="$2"
+  local cap="${TEST_ROOT}/cap-nativefs-${label}.json"
+  env -i PATH="$PATH" HOME="$HOME" \
+    GRIMSEL_BOX_BIN="${STUB_BIN}" \
+    GRIMSEL_BOX_TEMPLATE_DIR="${tpl_dir}" \
+    GRIMSEL_BOX_STATE_ROOT="${STATE_ROOT}" \
+    GRIMSEL_BOX_CONFIG_DIR="${CFG_DIR}" \
+    GRIMSEL_BOX_AGENT_HOME_ROOT="${HOME_ROOT}" \
+    GRIMSEL_BOX_TMP_ROOT="${TMP_ROOT}" \
+    STUB_CAPTURE_FILE="${cap}" \
+    "${WRAPPER}" --provider claude --cwd "${DEFAULT_WS}" --agent-id "nativefs-${label}" \
+    -- /bin/sh > /dev/null
+  printf '%s' "${cap}"
+}
+
+assert_native_fs_case() {
+  local cap="$1"
+  local expect_private_tmp="$2"   # 1 = TMPDIR must be /tmp, 0 = host-bound TMPDIR
+  local expect_mode="$3"          # expected native-filesystem-mode in output ("" = absent)
+  local expect_policy="$4"        # expected native-filesystem-policy in output ("" = absent)
+  python3 - "${cap}" "${TMP_ROOT}" "${expect_private_tmp}" "${expect_mode}" "${expect_policy}" <<'PY'
+import json, platform, sys, tomllib
+cap = json.load(open(sys.argv[1]))
+tmp_root = sys.argv[2]
+expect_private = sys.argv[3] == "1"
+expect_mode = sys.argv[4]
+expect_policy = sys.argv[5]
+parsed = tomllib.loads(cap["config_text"])
+env = parsed["agent"]["env"]
+exp = parsed.get("experimental-features", {})
+
+# The experimental-features pass-through keeps the policy and mode keys verbatim.
+if expect_mode:
+    assert exp.get("native-filesystem-mode") == expect_mode, f"mode lost: {exp}"
+else:
+    assert "native-filesystem-mode" not in exp, f"unexpected mode: {exp}"
+if expect_policy:
+    assert exp.get("native-filesystem-policy") is (expect_policy == "true"), f"policy lost: {exp}"
+else:
+    assert "native-filesystem-policy" not in exp, f"unexpected policy: {exp}"
+
+fs = parsed["agent"]["filesystem"]
+granted = list(fs.get("read", [])) + list(fs.get("write", []))
+host_tmp_grants = [p for p in granted if p.startswith(tmp_root)]
+if expect_private and platform.system() == "Linux":
+    assert env["TMPDIR"] == "/tmp", f"TMPDIR must be private /tmp: {env['TMPDIR']}"
+    assert env["CLAUDE_CODE_TMPDIR"] == "/tmp", f"CLAUDE_CODE_TMPDIR: {env['CLAUDE_CODE_TMPDIR']}"
+    assert not host_tmp_grants, f"host temp directory must not be granted: {host_tmp_grants}"
+else:
+    assert env["TMPDIR"].startswith(tmp_root + "/"), f"TMPDIR must stay host-bound: {env['TMPDIR']}"
+    assert env["CLAUDE_CODE_TMPDIR"] == env["TMPDIR"]
+    assert env["TMPDIR"] in fs["read"] and env["TMPDIR"] in fs["write"], "host TMPDIR must stay granted"
+PY
+}
+
+TPL_RW="${TEST_ROOT}/tpl-nativefs-rw"
+make_native_fs_templates "${TPL_RW}" $'native-filesystem-policy = true\nnative-filesystem-mode = "read-write"'
+assert_native_fs_case "$(run_native_fs_case rw "${TPL_RW}")" 1 "read-write" "true"
+pass "native read-write mode keeps native-filesystem-mode and switches TMPDIR to private /tmp on Linux"
+
+TPL_RW_SQ="${TEST_ROOT}/tpl-nativefs-rw-sq"
+make_native_fs_templates "${TPL_RW_SQ}" $'native-filesystem-policy = true # enable\nnative-filesystem-mode = \'read-write\''
+assert_native_fs_case "$(run_native_fs_case rwsq "${TPL_RW_SQ}")" 1 "read-write" "true"
+pass "native read-write detection tolerates single quotes and trailing comments"
+
+TPL_FULL="${TEST_ROOT}/tpl-nativefs-full"
+make_native_fs_templates "${TPL_FULL}" $'native-filesystem-policy = true\nnative-filesystem-mode = "full"'
+assert_native_fs_case "$(run_native_fs_case full "${TPL_FULL}")" 0 "full" "true"
+pass "native full mode passes through unchanged and keeps host-bound TMPDIR"
+
+TPL_DEFAULT_MODE="${TEST_ROOT}/tpl-nativefs-default"
+make_native_fs_templates "${TPL_DEFAULT_MODE}" $'native-filesystem-policy = true'
+assert_native_fs_case "$(run_native_fs_case defmode "${TPL_DEFAULT_MODE}")" 0 "" "true"
+pass "native policy without a mode keeps host-bound TMPDIR"
+
+TPL_POLICY_OFF="${TEST_ROOT}/tpl-nativefs-off"
+make_native_fs_templates "${TPL_POLICY_OFF}" $'native-filesystem-policy = false\nnative-filesystem-mode = "read-write"'
+assert_native_fs_case "$(run_native_fs_case off "${TPL_POLICY_OFF}")" 0 "read-write" "false"
+pass "read-write mode without enabled native policy keeps host-bound TMPDIR"
+
+TPL_COMMENTED="${TEST_ROOT}/tpl-nativefs-commented"
+make_native_fs_templates "${TPL_COMMENTED}" $'# native-filesystem-policy = true\n# native-filesystem-mode = "read-write"\ningress = false'
+assert_native_fs_case "$(run_native_fs_case commented "${TPL_COMMENTED}")" 0 "" ""
+pass "commented native filesystem examples do not change TMPDIR"
+
+# ---- Section 14: package_runtime.sh Linux helper consistency ----
+
+PKG_SCRIPT="${PASEO_DIR}/scripts/package_runtime.sh"
+make_fake_build_dir() {
+  local dir="$1"
+  shift
+  rm -rf "${dir}"
+  mkdir -p "${dir}"
+  local name
+  for name in "$@"; do
+    printf '#!/bin/sh\nexit 0\n' > "${dir}/${name}"
+    chmod 0755 "${dir}/${name}"
+  done
+}
+
+# 14a. A complete Linux build directory packages both binaries and keeps schema_version 1.
+BUILD_OK="${TEST_ROOT}/pkg-build-ok"
+make_fake_build_dir "${BUILD_OK}" strands-box strands-box-contain-trampoline strands-box-sock-alias
+PKG_OK="${TEST_ROOT}/pkg-out-ok"
+"${PKG_SCRIPT}" --bin-dir "${BUILD_OK}" --output-dir "${PKG_OK}" --os linux --arch x86_64 \
+  --version 9.9.9-test --force > /dev/null
+python3 - "${PKG_OK}" <<'PY'
+import json, os, sys
+root = sys.argv[1]
+manifest = json.load(open(os.path.join(root, "runtime-manifest.json")))
+assert manifest["schema_version"] == 1, manifest
+assert manifest["os"] == "linux" and manifest["version"] == "9.9.9-test"
+for name in ("strands-box", "strands-box-contain-trampoline", "strands-box-sock-alias"):
+    path = os.path.join(root, "bin", name)
+    assert os.path.isfile(path) and os.access(path, os.X_OK), f"{name} missing or not executable"
+PY
+pass "package_runtime packages Linux binary and trampoline from one build directory with schema_version 1"
+
+# 14b. Missing trampoline in a build directory fails closed for Linux.
+BUILD_NO_TRAMP="${TEST_ROOT}/pkg-build-no-tramp"
+make_fake_build_dir "${BUILD_NO_TRAMP}" strands-box
+expect_fail "package_runtime rejects Linux build directory without trampoline" 1 \
+  "${PKG_SCRIPT}" --bin-dir "${BUILD_NO_TRAMP}" --output-dir "${TEST_ROOT}/pkg-out-no-tramp" \
+  --os linux --arch x86_64 --force
+
+# 14c. A non-executable trampoline is rejected.
+BUILD_NOEXEC="${TEST_ROOT}/pkg-build-noexec"
+make_fake_build_dir "${BUILD_NOEXEC}" strands-box strands-box-contain-trampoline
+chmod 0644 "${BUILD_NOEXEC}/strands-box-contain-trampoline"
+expect_fail "package_runtime rejects non-executable trampoline" 1 \
+  "${PKG_SCRIPT}" --bin-dir "${BUILD_NOEXEC}" --output-dir "${TEST_ROOT}/pkg-out-noexec" \
+  --os linux --arch x86_64 --force
+
+# 14d. A symlinked trampoline is rejected.
+BUILD_LINK="${TEST_ROOT}/pkg-build-link"
+make_fake_build_dir "${BUILD_LINK}" strands-box
+make_fake_build_dir "${TEST_ROOT}/pkg-other-tramp" strands-box-contain-trampoline
+ln -s "${TEST_ROOT}/pkg-other-tramp/strands-box-contain-trampoline" "${BUILD_LINK}/strands-box-contain-trampoline"
+expect_fail "package_runtime rejects symlinked trampoline" 1 \
+  "${PKG_SCRIPT}" --bin-dir "${BUILD_LINK}" --output-dir "${TEST_ROOT}/pkg-out-link" \
+  --os linux --arch x86_64 --force
+
+# 14e. Binary and helper directory from different builds are rejected.
+BUILD_A="${TEST_ROOT}/pkg-build-a"
+BUILD_B="${TEST_ROOT}/pkg-build-b"
+make_fake_build_dir "${BUILD_A}" strands-box strands-box-contain-trampoline
+make_fake_build_dir "${BUILD_B}" strands-box strands-box-contain-trampoline
+expect_fail "package_runtime rejects binary and helpers from different build directories" 1 \
+  "${PKG_SCRIPT}" --strands-box-bin "${BUILD_A}/strands-box" --bin-dir "${BUILD_B}" \
+  --output-dir "${TEST_ROOT}/pkg-out-mixed" --os linux --arch x86_64 --force
+
+# 14f. macOS bundles do not need the Linux trampoline.
+PKG_DARWIN="${TEST_ROOT}/pkg-out-darwin"
+"${PKG_SCRIPT}" --bin-dir "${BUILD_NO_TRAMP}" --output-dir "${PKG_DARWIN}" --os darwin --arch arm64 \
+  --version 9.9.9-test --force > /dev/null
+python3 - "${PKG_DARWIN}" <<'PY'
+import json, os, sys
+manifest = json.load(open(os.path.join(sys.argv[1], "runtime-manifest.json")))
+assert manifest["schema_version"] == 1 and manifest["os"] == "darwin"
+assert not os.path.exists(os.path.join(sys.argv[1], "bin", "strands-box-contain-trampoline"))
+PY
+pass "package_runtime keeps macOS bundles free of the Linux trampoline requirement"
+
+# 14g. --require-linux-helpers applies the checks to a lone --strands-box-bin.
+expect_fail "package_runtime --require-linux-helpers rejects missing trampoline for --strands-box-bin" 1 \
+  "${PKG_SCRIPT}" --strands-box-bin "${BUILD_NO_TRAMP}/strands-box" --require-linux-helpers \
+  --output-dir "${TEST_ROOT}/pkg-out-require" --os linux --arch x86_64 --force
+
 printf '\nSummary: %d passed, %d failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"
 [[ "${FAIL_COUNT}" -eq 0 ]]

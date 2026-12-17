@@ -91,6 +91,28 @@ template:
           # 允许 grimsel-box 在内层沙箱中挂载独立 /proc。
           procMount: Unmasked
           # 放行内层沙箱创建所需的系统调用；内层 seccomp 由 grimsel-box 自行施加。
+          #
+          # 可选：把 Unconfined 收紧为最小化 Localhost seccomp 配置
+          # （deploy/openhands/seccomp-grimsel-box.json）。该配置在常规工作负载调用之上，
+          # 仅额外放行 unshare / clone / clone3 / setns / mount / mount_setattr / umount2 /
+          # pivot_root / chroot / seccomp / process_vm_readv / openat2 / pidfd_open /
+          # pidfd_send_signal / prctl / capget / capset 等外层所需调用，并继续拒绝
+          # init_module / finit_module / delete_module / bpf / kexec_* / ptrace / reboot /
+          # swapon / perf_event_open / io_uring_* 等高危调用。切换步骤：
+          #   1. 把 seccomp-grimsel-box.json 分发到每个节点的 kubelet seccomp 根目录下的
+          #      profiles/ 子目录（默认 /var/lib/kubelet/seccomp/profiles/seccomp-grimsel-box.json）。
+          #   2. 把下面两行替换为（localhostProfile 相对 kubelet seccomp 根目录）：
+          #        seccompProfile:
+          #          type: Localhost
+          #          localhostProfile: profiles/seccomp-grimsel-box.json
+          #   3. 保持 procMount: Unmasked、hostUsers: false 与 capabilities.drop: [ALL] 不变；
+          #      不要在 Pod 中添加 BPF / PERFMON / SYS_ADMIN 能力。
+          # 注意：
+          #   - 本仓库的 examples/cloud-deployments/eks/run.py 准入校验当前只接受 Unconfined，
+          #     切换到 Localhost 前需同步放宽该校验；本模板缺省保持 Unconfined。
+          #   - 节点上缺少该配置文件时，kubelet 会拒绝启动容器（CreateContainerError）。
+          #   - native-filesystem-mode = "read-write" 不需要 CAP_BPF / CAP_PERFMON，
+          #     因此可以与本 Localhost 配置及 capabilities.drop: [ALL] 组合使用。
           seccompProfile:
             type: Unconfined
         # --------------------------------------------------------------

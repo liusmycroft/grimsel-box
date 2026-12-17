@@ -13,8 +13,10 @@ Runs with the feature disabled use the [standard Box Core requirements](getting-
 
 ## Enable native filesystem policy
 
-Signed macOS releases include the Cargo feature. The experiment still requires the compatible
-system described above and the runtime opt-in below. For a source build, build the product and its helpers:
+Signed macOS releases and the Linux x86-64 and Linux ARM64 release bundles include the Cargo feature,
+and so does the OpenHands image built from `deploy/openhands/Dockerfile`. The experiment still requires the
+compatible system described above and the runtime opt-in below; a binary that includes the feature leaves
+native interception disabled until the configuration selects it. For a source build, build the product and its helpers:
 
 ```sh
 cargo build --release --locked -p strands-box -p strands-box-containment --features native-filesystem-policy
@@ -41,15 +43,26 @@ Signed macOS release artifacts include the experiment's code; unsigned build art
 Linux ARM64 and Linux x86-64 builds support this feature when compiled with `native-filesystem-policy`.
 Builds without that Cargo feature refuse the setting during configuration validation, before creating Box state or starting a workload.
 
-The host must support seccomp user notifications, descriptor injection, active BPF Linux Security Module hooks, BPF type information, and thread-level process descriptors (`PIDFD_THREAD`, Linux 6.9 or later).
-`/sys/kernel/security/lsm` must include `bpf` (for example, by booting the kernel with `bpf` in `lsm=`), and `pidfd_open` with `O_EXCL` (`PIDFD_THREAD`) must succeed; Box checks both before loading BPF programs or creating Box state and fails closed if either is absent.
+The requirements depend on the [filesystem mode](#choose-the-linux-filesystem-mode) that the configuration selects.
+Both modes need seccomp user notifications and descriptor injection with `SECCOMP_ADDFD_FLAG_SEND` (Linux 5.14 or later; Linux 5.15 LTS is the supported baseline).
+
+The `read-write` mode needs nothing else: no active BPF Linux Security Module, no BPF type information, no thread-level process descriptors, and no capabilities.
+An ordinary user on Linux 5.15 LTS or later can run it, as can an OpenHands container or a Kubernetes pod that drops all capabilities.
+
+The `full` mode also needs active BPF Linux Security Module hooks and BPF type information.
+`/sys/kernel/security/lsm` must include `bpf` (for example, by booting the kernel with `bpf` in `lsm=`), and `/sys/kernel/btf/vmlinux` must exist.
+On Linux 6.9 or later, Box registers each worker with a thread-level process descriptor (`PIDFD_THREAD`, `pidfd_open` with `O_EXCL`).
+On Linux 6.1 through 6.8, where that flag is unavailable, Box runs deletes and renames in one single-threaded helper process that it registers with an ordinary process descriptor.
+Box checks these requirements before loading BPF programs or creating Box state and fails closed if any is absent.
 BPF lets Box attach the checks that prevent delete and rename from affecting a replacement file.
 The checks use the kernel's file identity while the filesystem operation holds its locks.
+The [kernel and environment matrix](#linux-kernel-and-environment-matrix) lists each combination.
 Testing used Amazon Linux 2023 on ARM64 with kernel `6.12.111-136.204.amzn2023.aarch64` and Ubuntu 24.04.5 LTS on x86-64 with kernel `7.0.0-1021-gcp`.
 Other kernels and distributions need qualification.
 
-Start the trusted Box process with `CAP_BPF` and `CAP_PERFMON` when any workload selects native checks.
+In `full` mode, start the trusted Box process with `CAP_BPF` and `CAP_PERFMON` when any workload selects native checks.
 These are Linux capabilities for loading BPF programs and accessing the required tracing hooks.
+The `read-write` mode loads no BPF program, so it needs neither capability and the paragraphs below about loader capabilities do not apply to it.
 The Box process need not run as root.
 It loads its checks and drops these capabilities before creating runtime threads or launching workloads.
 It preserves other inherited capabilities, including the authority root needs to create its user namespace.
@@ -81,6 +94,155 @@ sudo setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
 Keep `strands-box-contain-trampoline` and `strands-box-sock-alias` beside the Box binary.
 The example launches the workload as the caller's user, with no supplementary groups.
 It does not install capabilities on any executable or configure the host's BPF support.
+
+## Choose the Linux filesystem mode
+
+On Linux, `native-filesystem-mode` in `[experimental-features]` selects how the adapter handles delete and rename:
+
+```toml
+[experimental-features]
+native-filesystem-policy = true
+native-filesystem-mode = "read-write"
+```
+
+| Value | Behavior | Needs |
+| --- | --- | --- |
+| `"full"` | Every checked operation runs, including delete and rename on host-bound paths such as the workspace. Delete and rename use the BPF guard. | Active BPF LSM, BPF type information, `CAP_BPF`, and `CAP_PERFMON`. |
+| `"read-write"` | Opens, reads, directory listing, path-only opens, writes, creation, truncation, directory creation, and symbolic-link creation run without the BPF guard. Delete and rename succeed only inside the sandbox's private `/tmp`. | Linux 5.15 LTS or later. No BPF LSM, BPF type information, or capabilities. |
+
+### Configuration rules
+
+- `native-filesystem-policy = true` without `native-filesystem-mode` behaves as `"full"`. Existing configurations, stored records, and tests keep their meaning.
+- `native-filesystem-mode` with `native-filesystem-policy` absent or `false` is a configuration error. Box refuses it before it creates state.
+- Any value other than `"full"` or `"read-write"` is a configuration error.
+- The mode applies to the whole box. A per-process `native-filesystem-policy` setting only chooses whether that process is mediated.
+- A configuration that selects `"read-write"` requires [record version 46](#stored-configuration-and-rollback). An older binary refuses the box instead of ignoring the mode.
+- `"full"` never falls back to `"read-write"`. If the guard cannot load, startup stops. Choose `"read-write"` explicitly to run without the guard.
+- Changes apply on the next Box run.
+
+### Security boundary
+
+Both modes send every open, write, creation, truncation, directory creation, and symbolic-link creation through a Dogwood decision before Box performs the effect.
+Box opens the approved object and transfers that descriptor, so the workload never races the check.
+
+In `read-write` mode, Box cannot hold the kernel's file identity across a delete or rename without the BPF guard.
+A process outside the sandbox could replace a host-bound entry between the check and the effect.
+Box therefore refuses `unlink`, `unlinkat`, `rmdir`, `rename`, `renameat`, and `renameat2` on host-bound paths such as the workspace, `HOME`, a host-bound `TMPDIR`, and any granted directory.
+The workload receives a permission error before any Dogwood decision, and the entries stay unchanged.
+Use `"full"` when the workload must delete or rename files in a host-bound directory.
+
+With native filesystem policy enabled in either mode, Box removes `linkat` from the system calls it permits, so creating a hard link fails with `EPERM`.
+Without this, a hard link would give a denied or labeled file a second name that path rules do not cover.
+
+### Linux kernel and environment matrix
+
+| Environment | Mode | Requirements |
+| --- | --- | --- |
+| Linux 5.15 LTS (5.14 or later) | `read-write` | Seccomp user notification with `SECCOMP_ADDFD_FLAG_SEND`. No BPF LSM, no BTF, no capabilities. Runs as an ordinary user, in OpenHands containers, and in Kubernetes pods with `capabilities.drop: ["ALL"]`. |
+| Linux 6.1 through 6.8 | `full` | `bpf` in `/sys/kernel/security/lsm`, `/sys/kernel/btf/vmlinux`, and `CAP_BPF` plus `CAP_PERFMON` for the Box process at startup. Deletes and renames run in one single-threaded helper process registered with an ordinary process descriptor. |
+| Linux 6.9 or later | `full` | The same BPF LSM, BTF, and capability requirements. Workers register with `PIDFD_THREAD`. |
+
+`read-write` also runs on Linux 6.1 and later. Linux 5.15 through 5.18 support only `read-write`.
+A kernel without `bpf` in `/sys/kernel/security/lsm`, or a process without `CAP_BPF`, cannot start `full` mode. Neither limits `read-write`.
+
+Other settings stop startup before the workload runs, in both modes:
+
+- `kernel.yama.ptrace_scope = 2`, which blocks the `process_vm_readv` calls Box uses to read request paths.
+- A container seccomp filter that refuses `unshare`, `mount`, `pivot_root`, or `process_vm_readv`. See [Container seccomp profile](#container-seccomp-profile).
+- An operating system policy that prevents unprivileged user namespaces, such as the Ubuntu 24.04 AppArmor restriction. See [Operating system and container permissions](linux-requirements.md#operating-system-and-container-permissions).
+
+### Private temporary directory
+
+Each launch mounts a fresh `tmpfs` at `/tmp` inside the sandbox's own mount namespace. No process outside the sandbox can reach it.
+Because no outside process can replace an entry there, Box can delete and rename in it without the BPF guard in `read-write` mode.
+For each request, Box takes one lock, resolves the entry, asks Dogwood, verifies the object identity again, runs `unlinkat` or `renameat2`, and records the outcome. Requests in the private `/tmp` run one at a time.
+
+An operation qualifies only when every path it names (the source, and the destination of a rename) lies on that private `tmpfs`.
+Box checks that the filesystem type is `tmpfs` and that its device differs from the host's `/tmp`.
+A rename between the private `/tmp` and a host-bound directory is refused.
+
+`renameat2` accepts `RENAME_NOREPLACE`. When the destination already exists, the call fails with `EEXIST`.
+GNU `mv`, Rust `tempfile`, `uv`, and `cargo` use that flag. Box still refuses `RENAME_EXCHANGE`, `RENAME_WHITEOUT`, and every other flag.
+
+Point `TMPDIR` at `/tmp` so temporary files land in the private `tmpfs`:
+
+```toml
+[agent.env]
+TMPDIR = "/tmp"
+```
+
+The OpenHands templates already set `TMPDIR = "/tmp"`. The Paseo wrapper `run-paseo-in-grimsel-box.sh` sets `TMPDIR` to `/tmp` and stops granting its per-agent host temporary directory when the final configuration enables `native-filesystem-policy` with `native-filesystem-mode = "read-write"` on Linux.
+Without that combination, the wrapper keeps its host-bound `TMPDIR` and grants.
+
+### Remote Grimsel policy and runtime libraries
+
+Every checked open can cost one decision request and one record request to a remote `[grimsel]` server.
+Dynamic loaders and interpreters open many shared libraries for each process, so those requests add up quickly.
+
+A Grimsel server can mark a decision with `ro_runtime_cacheable`. Older servers omit the field, which means `false`.
+The server sets it only for an allowed `fs:read` (`read_content` or `enumerate`) on a configured read-only system runtime path with no taint change and no time-based rule.
+The default paths are `/lib/`, `/lib64/`, `/usr/lib/`, `/usr/lib64/`, `/usr/share/`, and `/etc/ld.so.cache`.
+Box caches the decision under the policy generation, the policy hash, the device and inode of the file, and the operation.
+For later opens of the same file under the same policy version, Box skips the repeated decision and record requests, but only when the open is purely read-only.
+Writes, creation, truncation, and every file outside those paths, including workspace files, always go to the server.
+
+Native interception also exposes reads the default Grimsel `policy.dw` did not have to cover before.
+That policy allowed `fs:read` only under `~`, `~/proj`, and `/workspace`, so loaders and interpreters that read `/usr/lib`, `/lib`, and `/etc` would be denied at startup.
+The `policy.dw` that ships with Grimsel adds read-only rules for those system library locations.
+A policy you maintain needs equivalent read-only rules for the same locations, and no write rules.
+
+### Tool compatibility
+
+In `read-write` mode, tools that replace files in a host-bound directory with a rename or delete fail with a permission error. Set these variables in `[agent.env]` to avoid the common cases:
+
+```toml
+[agent.env]
+TMPDIR = "/tmp"
+GIT_OPTIONAL_LOCKS = "0"
+PYTHONDONTWRITEBYTECODE = "1"
+```
+
+- `GIT_OPTIONAL_LOCKS=0` stops read-only Git commands such as `git status` from taking `index.lock` to refresh the index. Commands that rewrite repository files, such as `git add`, `git commit`, and `git checkout`, replace files by rename and need `"full"` mode.
+- `PYTHONDONTWRITEBYTECODE=1` stops Python from writing `.pyc` files next to sources by creating a temporary file and renaming it.
+- Compilers, test runners, and package managers that build in a host-bound directory and then rename their output need `"full"` mode, or a build directory under `/tmp`.
+- Operations inside `/tmp` work unchanged, including deletes, renames, and `RENAME_NOREPLACE`.
+
+On Linux 5.15 through 6.8, seccomp descriptor injection rejects `O_PATH` handles.
+At startup Box probes this, prints `this kernel cannot transfer O_PATH handles; path-only opens are refused`, and refuses path-only opens with a permission error.
+Every other native operation stays available. A tool that needs a path-only handle, for example to pin a directory before a later operation, receives that error.
+See [Linux coverage and limits](#linux-arm64-and-x86-64) for the probe and its failure behavior.
+
+### Container seccomp profile
+
+A container runtime applies its own seccomp filter before Box installs its restrictions.
+The runtime default filters (Docker's default profile and Kubernetes `RuntimeDefault`) refuse `unshare`, `mount`, `pivot_root`, namespace-creating `clone`, and `process_vm_readv`, all of which Box needs.
+The shipped OpenHands template therefore uses `Unconfined`.
+
+[`deploy/openhands/seccomp-grimsel-box.json`](../../deploy/openhands/seccomp-grimsel-box.json) is a narrower alternative.
+It is an OCI seccomp profile for x86-64 and aarch64 with `defaultAction: SCMP_ACT_ERRNO`.
+It allows ordinary runtime system calls plus the ones Box needs outside the workload: `unshare`, `clone`, `clone3`, `setns`, `mount`, `mount_setattr`, `umount2`, `pivot_root`, `chroot`, `seccomp`, `process_vm_readv`, `openat2`, `pidfd_open`, `pidfd_send_signal`, `prctl`, `capget`, and `capset`.
+It keeps refusing kernel module loading, `bpf`, `kexec_load`, `kexec_file_load`, `ptrace`, `reboot`, `swapon`, `perf_event_open`, `io_uring_setup`, `io_uring_enter`, and `io_uring_register`.
+Box's own filter still narrows the workload after setup.
+
+Because the profile refuses `bpf`, a container that uses it can run `"read-write"` mode and cannot run `"full"` mode.
+
+To use it with Docker or Docker Compose, pass the file as the seccomp security option:
+
+```sh
+docker run --security-opt seccomp=/absolute/path/seccomp-grimsel-box.json ...
+```
+
+For Kubernetes, copy the file to `profiles/seccomp-grimsel-box.json` under the kubelet seccomp directory on every node (by default `/var/lib/kubelet/seccomp/`), then set:
+
+```yaml
+securityContext:
+  seccompProfile:
+    type: Localhost
+    localhostProfile: profiles/seccomp-grimsel-box.json
+```
+
+Keep `procMount: Unmasked`, `hostUsers: false`, and `capabilities.drop: ["ALL"]`, and add no `BPF`, `PERFMON`, or `SYS_ADMIN` capability. A pod whose node lacks the file fails to start.
+Validate the file with `python3 -m json.tool deploy/openhands/seccomp-grimsel-box.json`.
 
 ## Select workloads
 
@@ -118,10 +280,11 @@ Shell and network policy checks remain active.
 Kernel event delivery and trusted launcher setup can still add overhead.
 
 A nonempty [`filesystem.receive_mounts` array](config.md#incoming-mount-declarations) is incompatible
-with enabled native filesystem policy checks for the same process.
-On Linux, Box requires no separate experimental flag for incoming mount declarations. This build
-still rejects nonempty arrays because incoming mount forwarding is unavailable. Disabling native checks does not enable it. On macOS,
-any `receive_mounts` key rejects configuration loading, including an explicit empty array; omit
+with enabled native filesystem policy checks for the same process, in both Linux modes.
+Box refuses the combination during configuration validation, before it creates state.
+On Linux, incoming mount declarations need no experimental flag and work for a process that leaves native checks disabled.
+To receive mounts, set `native-filesystem-policy = false` in that process's table, or leave the global setting off.
+On macOS, any `receive_mounts` key rejects configuration loading, including an explicit empty array; omit
 the key there.
 
 ## Coverage and limits
@@ -165,9 +328,10 @@ Mount restrictions still apply beneath Dogwood policy.
 The adapter uses Box's existing Dogwood history and adds no separate history skipping or batching beyond [history persistence](policy.md#history-persistence-and-process-crashes).
 
 For file opens, Box opens the approved file and transfers that descriptor into the workload.
-For delete and rename, kernel checks restrict the worker to the approved file identities.
+In `full` mode, for delete and rename, kernel checks restrict the worker to the approved file identities.
 Tests replace files and directories after authorization and after final user-space verification.
 The replacement survives those tests.
+In `read-write` mode, delete and rename run only inside the sandbox's [private `/tmp`](#private-temporary-directory) and are refused elsewhere.
 
 At startup, Box probes whether the running kernel can transfer `O_PATH` handles.
 These handles identify a file or directory without allowing content reads or writes.
@@ -180,18 +344,19 @@ Policy checks use the resolved object, and effects use its pinned descriptor or 
 `O_NOFOLLOW` preserves the final-link restriction. Kernel magic links remain restricted.
 Other unsupported open flags and file kinds receive a refusal.
 
-Hard links are different names for the same file contents. Box checks the requested name against
-filesystem grants and policy. Denying one name does not deny every link to that file. An allowed
-write through another name changes the shared contents, including contents visible through a denied
-name or a name outside the workload grants. Those other names do not become accessible.
+Hard links are different names for the same file contents. With native filesystem policy enabled, Box
+removes `linkat` from the system calls it permits, and `link` is already refused, so a workload cannot
+create a new name for a file. A link that existed before the run still names the same contents: denying
+one name does not deny every link to that file, and an allowed write through another name changes the
+shared contents. Those other names do not become accessible.
 
 Native entry handling has these limits in addition to baseline containment:
 
-- `renameat2` is supported only with zero flags. Box refuses nonzero flags, including
-  `RENAME_NOREPLACE` (refuse an existing destination), even when ordinary containment permits them.
-  GNU `mv` can request `RENAME_NOREPLACE` even for a plain move to a new name. With native
-  filesystem policy enabled, Box refuses that request with a permission error even when
-  filesystem grants and policy would permit the move.
+- `renameat2` is supported with zero flags and with `RENAME_NOREPLACE`. A `RENAME_NOREPLACE` request
+  whose destination exists fails with `EEXIST`. Box refuses every other flag, including `RENAME_EXCHANGE`
+  and `RENAME_WHITEOUT`, even when ordinary containment permits them.
+- In `read-write` mode, `unlink`, `unlinkat`, `rmdir`, and every rename form are refused unless all
+  named paths lie on the private `/tmp`. See [Choose the Linux filesystem mode](#choose-the-linux-filesystem-mode).
 - A rename cannot replace an existing directory, including an empty directory. Moving a directory
   to a new name is supported.
 - File and directory creation accept only the ordinary permission bits (`0000` through `0777`).
@@ -268,11 +433,14 @@ A [telemetry target](telemetry.md#include) that names `mcp_tool_calls` requires 
 A [`policy`](config.md#keys) table with `enforcement = "log_only"` requires record version 41.
 Record version 42 preserves each process's
 [`receive_mounts` array](config.md#incoming-mount-declarations). A record requires this version
-when any such array is nonempty; empty or omitted arrays do not require it. Record-format support
-does not enable mount forwarding. This build rejects nonempty arrays in Linux run configurations
-and any `receive_mounts` key in macOS run configurations before creating Box state.
+when any such array is nonempty; empty or omitted arrays do not require it. A nonempty array in a
+Linux run configuration is valid for a process that leaves native filesystem policy disabled, and
+Box refuses it before creating state when native checks are enabled for that process. Box refuses
+any `receive_mounts` key in a macOS run configuration before creating Box state.
 A `secret.type` key on a route or a remote MCP server requires record version 43.
 A [`mach`](config.md#mach-services) table on any tool or local MCP server requires record version 44.
+Selecting [`native-filesystem-mode = "read-write"`](#choose-the-linux-filesystem-mode) requires record version 46.
+Omitting the key leaves the record at the version the other features need.
 When a configuration selects more than one of these features, it uses the highest required version
 and retains every selection. Older binaries refuse unsupported versions.
 
@@ -287,6 +455,7 @@ If MCP argument wildcards are enabled, replace the stars with concrete arguments
 Replace each absolute MCP executable path with a bare program name that the server's `PATH`
 resolves to the intended executable.
 Remove all `[[agent.ingress]]` entries and egress backends before returning to a binary that supports only version 21.
+Remove `native-filesystem-mode = "read-write"` (or change it to `"full"`) before returning to a binary that predates the mode setting.
 Before switching binaries, check that the older build can read both the configuration record and policy history.
 If both builds support the same policy history format, run once with the current build.
 This writes a version 21 record while retaining that history.
@@ -325,6 +494,13 @@ Box refuses startup before the workload runs or the stored record changes.
 It does not silently disable the selected checks.
 An absent global setting or `false` keeps interception disabled.
 An absent process setting inherits the global default.
+
+### Can I run this without BPF LSM, `CAP_BPF`, or root?
+
+Yes, with `native-filesystem-mode = "read-write"` on Linux 5.15 LTS or later.
+It runs as an ordinary user and in containers that drop all capabilities.
+Deletes and renames succeed only in the private `/tmp`; host-bound paths refuse them.
+See [Choose the Linux filesystem mode](#choose-the-linux-filesystem-mode).
 
 ### Can I disable a tool while keeping the agent mediated?
 

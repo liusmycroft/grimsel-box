@@ -73,5 +73,5 @@ Repeat the checks when Box, macOS, the workload, or its configuration changes.
 
 Signed macOS releases include [experimental native filesystem policy](./native-filesystem-policy.md), which checks selected file operations against Box's configured access policy.
 It is disabled by default. This feature requires macOS 27 or later and a compatible signed build.
-Follow [Enable the experiment](./native-filesystem-policy.md#enable-the-experiment) for its build and signing requirements and the `box.toml` setting that enables it.
+Follow [Enable the experiment](./native-filesystem-policy.md#enable-native-filesystem-policy) for its build and signing requirements and the `box.toml` setting that enables it.
 If you enable the feature without meeting its requirements, Box does not start the configured program.

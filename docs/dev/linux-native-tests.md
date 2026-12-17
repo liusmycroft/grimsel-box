@@ -44,7 +44,7 @@ without either private switch.
 Use file effects, caller results, and durable policy history together when checking enforcement.
 These test families cover different boundaries; one family's result does not establish the others.
 
-The directory suite also checks the [narrower Linux operations](../user/native-filesystem-policy.md#linux-arm64):
+The directory suite also checks the [narrower Linux operations](../user/native-filesystem-policy.md#linux-arm64-and-x86-64):
 `renameat2_without_flags_uses_native_move_policy` requires both an allowed move and a policy refusal.
 Unsupported rename flags, sticky-bit creation, and existing-directory replacement require an
 explicit native refusal, no policy decision, and unchanged source and destination identities or bytes.
@@ -147,7 +147,7 @@ The comparison suite runs equivalent file operations through Strands Shell and d
 It checks the stored Dogwood events, policy decisions, command output, and final filesystem contents for each adapter.
 A passing run confirms the checked expectations for each adapter; it does not claim identical event streams.
 
-Use ARM64 or x86-64 Linux with the [native interception prerequisites](../user/native-filesystem-policy.md#linux-arm64-requirements),
+Use ARM64 or x86-64 Linux with the [native interception prerequisites](../user/native-filesystem-policy.md#linux-requirements),
 Python 3.9 or later, the repository's Rust toolchain, and a C compiler.
 Run as an ordinary user with passwordless access to `sudo setpriv` for `CAP_BPF` and `CAP_PERFMON`.
 These capabilities let the trusted Box process load its kernel checks.
