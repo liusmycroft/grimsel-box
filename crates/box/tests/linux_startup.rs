@@ -887,6 +887,7 @@ print("ALL_OK" if all(results) else "SOME_FAILED", flush=True)
                 request_id,
                 generation: 1,
                 policy_hash: "runtime-cache".to_string(),
+                model_hash: String::new(),
                 determining_policies: vec![dbox_proto::PolicyRuleInfo {
                     id: "allow-all".to_string(),
                     revision: "1".to_string(),

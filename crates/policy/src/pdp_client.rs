@@ -348,7 +348,7 @@ impl PdpClientInner {
                 };
                 entry.clone()
             };
-            let extra_deleg = envelope.as_ref().and_then(|e| e.delegation.as_deref());
+            let extra_deleg = envelope.as_ref().and_then(|e| e.delegation_permit.as_deref());
             match send_record_once_or_connect_retry(
                 &self.agent,
                 &self.base_url,
@@ -501,7 +501,7 @@ impl PdpClient {
                             .unwrap_or_else(|e| e.into_inner())
                             .delegation
                             .clone();
-                        let extra_deleg = envelope.as_ref().and_then(|e| e.delegation.as_deref());
+                        let extra_deleg = envelope.as_ref().and_then(|e| e.delegation_permit.as_deref());
                         let err = redact_client_error(
                             err,
                             &[
@@ -607,8 +607,8 @@ impl PdpClient {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let mut merged = per_call.unwrap_or_default();
-        if merged.delegation.is_none() {
-            merged.delegation = defaults.delegation.clone();
+        if merged.delegation_permit.is_none() {
+            merged.delegation_permit = defaults.delegation.clone();
         }
         if merged.task_id.is_none() {
             merged.task_id = defaults.task_id.clone();
@@ -680,7 +680,7 @@ impl PdpClient {
         }
         let url = self.url("/v1/decide");
         let merged = self.merge_envelope(envelope);
-        let extra_deleg = merged.as_ref().and_then(|e| e.delegation.as_deref());
+        let extra_deleg = merged.as_ref().and_then(|e| e.delegation_permit.as_deref());
         let body = DecideRequest {
             event: event_to_json(event),
             envelope: merged.clone(),
@@ -731,7 +731,7 @@ impl PdpClient {
         deadline: Option<Instant>,
     ) -> Result<RecordResponse, RecordError> {
         let envelope = self.merge_envelope(envelope);
-        let extra_deleg = envelope.as_ref().and_then(|e| e.delegation.as_deref());
+        let extra_deleg = envelope.as_ref().and_then(|e| e.delegation_permit.as_deref());
         match send_record_once_or_connect_retry(
             &self.inner.agent,
             &self.inner.base_url,
@@ -1181,7 +1181,7 @@ pub(crate) mod tests {
         client.set_task_id(Some("default-task".to_string()));
 
         let per_call = RequestEnvelope {
-            delegation: Some("override-deleg".to_string()),
+            delegation_permit: Some("override-deleg".to_string()),
             ..Default::default()
         };
         let resp = client
@@ -1196,7 +1196,7 @@ pub(crate) mod tests {
                 .contains("authorization: bearer scoped-secret")
         );
         let parsed: serde_json::Value = serde_json::from_str(&body).expect("json body");
-        assert_eq!(parsed["envelope"]["delegation"], "override-deleg");
+        assert_eq!(parsed["envelope"]["delegation_permit"], "override-deleg");
         assert_eq!(parsed["envelope"]["task_id"], "default-task");
     }
 
@@ -1286,6 +1286,7 @@ pub(crate) mod tests {
             .send_heartbeat(&HeartbeatRequest {
                 agent_id: "agent-a".to_string(),
                 group_id: "team-dev".to_string(),
+                instance_id: None,
                 mode: "grimsel-box".to_string(),
                 host: Some("localhost".to_string()),
                 pid: Some(42),
@@ -1464,6 +1465,7 @@ pub(crate) mod tests {
             .send_heartbeat(&HeartbeatRequest {
                 agent_id: "agent-a".to_string(),
                 group_id: "team-dev".to_string(),
+                instance_id: None,
                 mode: "grimsel-box".to_string(),
                 host: None,
                 pid: None,

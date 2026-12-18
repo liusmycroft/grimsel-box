@@ -1024,6 +1024,7 @@ when temporal {
                                     request_id,
                                     generation: generation.load(Ordering::SeqCst),
                                     policy_hash: "e2e-dogwood".to_string(),
+                                    model_hash: String::new(),
                                     determining_policies,
                                     errors,
                                     taint_version: None,
@@ -2118,6 +2119,7 @@ when { context.input.path == "~/protected.txt" };
                                         request_id: extract_request_id(&event).unwrap_or_default(),
                                         generation: 1,
                                         policy_hash: "concurrent".to_string(),
+                                        model_hash: String::new(),
                                         determining_policies: vec![PolicyRuleInfo {
                                             id: "allow-all".to_string(),
                                             revision: "1".to_string(),

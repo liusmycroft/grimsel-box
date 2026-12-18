@@ -1352,6 +1352,7 @@ fn spawn_heartbeat_thread(
                 let req = HeartbeatRequest {
                     agent_id: identity.agent_id.clone(),
                     group_id: identity.group_id.clone(),
+                    instance_id: None,
                     mode: HEARTBEAT_MODE.to_string(),
                     host: host.clone(),
                     pid,
@@ -1761,7 +1762,7 @@ pub(crate) mod tests {
                     && body["event"]["action"]["id"] == "http:request"
             })
             .expect("http decide");
-        assert_eq!(decide_http.1["envelope"]["delegation"], "deleg-root");
+        assert_eq!(decide_http.1["envelope"]["delegation_permit"], "deleg-root");
         assert_eq!(decide_http.1["envelope"]["task_id"], "task-42");
         let parsed_ev =
             dbox_proto::event_from_json(&decide_http.1["event"], 0).expect("valid event");
