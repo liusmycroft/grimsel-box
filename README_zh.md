@@ -14,13 +14,22 @@ Grimsel Box 在操作系统级沙箱中运行 AI 编程 Agent（如 Claude Code�
 - **单机本地模式**：通过 `box` CLI 或 `strands-box` 在单机执行本地 [Dogwood](https://github.com/dogwood-policy/dogwood)（`policy.dw`）策略。
 - **Grimsel 控制面模式**：接入 [Grimsel](https://github.com/liusmycroft/grimsel) 集中式控制面，实现多 Agent 统一裁决、策略热更新、操作审计、多 Agent 委托约束、跨 Agent 污点追踪，以及 **OpenHands** 与 **Paseo** 开箱即用集成。
 
-## 核心原理
+## 架构与核心原理
 
-![Grimsel Box 将 Agent 隔离在操作系统沙箱内，并在边界处按策略拦截与放行文件、命令、网络和 MCP 请求。](docs/cli/images/how-box-works.png)
+![Grimsel Box 架构图](docs/assets/architecture-zh.svg)
 
-- **操作系统级边界隔离与幻影凭证**：在 Linux 上通过 user/mount/PID/network namespaces 与 seccomp-BPF 隔离工作负载，在 macOS Apple silicon 上通过 Seatbelt 隔离。真实模型 API 密钥保留在沙箱外，仅在策略放行时由出网网关通过幻影令牌替换注入。
-- **本地模式与远端控制面模式**：未配置远端地址时，直接按本地 `policy.dw` 运行；配置 `[grimsel]` 或 `GRIMSEL_URL` 后，无需本地 `policy.dw`，所有策略裁决与审计交由 Grimsel 控制面统一处理，控制面不可达时自动 fail-closed 拒绝。
-- **安全 Docker Socket 代理（`grimsel-docker-proxy`）**：面向 OpenHands 单机 Docker 模式，仅对匹配条件的 Grimsel 沙箱容器注入嵌套隔离选项并自动签发/吊销每沙箱令牌，避免将宿主机 Docker Socket 直接暴露给应用容器。
+Grimsel Box 自上而下按应用与场景、核心服务与基础底座组织，将 Agent 进程隔离在操作系统沙箱内，并在进程外完成策略裁决与边界防护：
+
+- **应用与场景（`box` CLI / 宿主平台集成）**：支持通过交互式 `box` CLI 在单机运行本地策略、接入 Grimsel 控制面集中治理，以及 **OpenHands** 容器隔离、**Paseo** 受管运行与主流编程 Agent 适配模板。
+- **核心服务（`strands-box` / `grimsel-docker-proxy`）**：由无界面沙箱运行时在 Agent 进程之外拦截每次文件读写、Shell 与 Python 命令、网络建连、HTTP 外发和 MCP 工具调用，先校验策略再执行。真实模型 API 密钥始终保存在沙箱外部，沙箱内仅使用占位凭证，仅当请求通过策略校验时才由出网网关在边界处替换注入。未配置远端地址时直接求值本地 `policy.dw`；配置 `[grimsel]` 或 `GRIMSEL_URL` 后交由 Grimsel 控制面集中裁决与审计，控制面不可达时自动阻断（fail-closed）。面对 OpenHands 单机 Docker 模式，由 `grimsel-docker-proxy` 仅对匹配的受管沙箱容器注入嵌套隔离选项并自动签发和吊销独立的沙箱 `Agent Key`，不向应用容器直接暴露宿主机 Docker Socket。
+- **基础底座**：基于 Linux user/mount/PID/network namespaces 与 seccomp-BPF（可选启用原生文件系统策略）、macOS Apple silicon Seatbelt、官方 Dogwood 策略引擎，以及 Docker Compose v2 与 Kubernetes 1.33+ 运行环境构建，并支持将出站目录以 `:ro` 只读方式挂载给外部审核守护进程。
+
+## 三组件协作流程
+
+![Grimsel 三组件协作流程](docs/assets/collaboration-zh.svg)
+
+- **上线前验证闭环（`Grimsel ↔ Grimsel Analyzer`）**：调整全局注册表或 `.dw` 策略后，**Grimsel** 编译生成带唯一哈希（`model_hash`）的安全模型包；**Grimsel Analyzer** 从 `GET /v1/verification/bundle` 拉取完整模型包执行 `cvc5` 形式化验证，在上线前阻断存在越权或数据泄露风险的规则。
+- **运行时执行闭环（`Grimsel ↔ Grimsel Box`）**：受管 AI Agent 运行在 **Grimsel Box** 沙箱内，每次操作由进程外拦截组件携带限权 `Agent Key`（及可选 `Delegation Permit`）向 `dbox-server` 请求裁决（`POST /v1/decide`），严格按 fail-closed 方式执行，并在完成后通过 `POST /v1/record` 上报结果与文件摘要；需要对外交接文件时，可选的只读守护进程 `dbox-redactor` 以 `:ro` 权限扫描出站目录并调用 `POST /v1/taint/declassify` 受控放行。
 
 ## 从源码构建
 
@@ -45,7 +54,7 @@ cd grimsel-box
 
 cargo fetch --locked
 
-# 编译无 TUI 的 Box Core 二进制到 target/release
+# 编译无界面的 Box Core 二进制到 target/release
 cargo build --locked --release -p strands-box -p strands-box-containment
 
 # 可选：启用实验性原生文件系统策略（支持 macOS、Linux ARM64 与 Linux x86-64）
@@ -76,7 +85,7 @@ cd /path/to/your-project
 box run claude
 ```
 
-如需以无 TUI 方式运行自定义 `box.toml`：
+如需直接运行自定义 `box.toml`（不启动交互界面）：
 
 ```sh
 ./target/release/strands-box run --config /path/to/box.toml
@@ -117,11 +126,11 @@ export GRIMSEL_SCOPED_TOKEN="<your-scoped-token>"
 
 | 变量名 | 用途 | 默认值与说明 |
 | --- | --- | --- |
-| `GRIMSEL_URL` | 控制面地址（`http://` 或 `https://`） | 设置非空即启用远端模式 |
+| `GRIMSEL_URL` | 控制面地址（`http://` 或 `https://`） | 配置后即启用远端模式 |
 | `GRIMSEL_AGENT_ID` | 上报给 Grimsel 的 Agent 身份 | 默认取 `[grimsel].agent_id` 或 `box.toml` 的 `name` |
 | `GRIMSEL_GROUP_ID` | 策略组 / 作用域 | `"default"` |
-| `GRIMSEL_SCOPED_TOKEN` | 作用域 Bearer 令牌（仅环境变量） | 对应 `token_env` 默认值 |
-| `GRIMSEL_DELEGATION_TOKEN` | 多 Agent 委托令牌（可选） | 对应 `delegation_env` 默认值 |
+| `GRIMSEL_SCOPED_TOKEN` | Agent Key（限权运行时凭证，仅通过环境变量传入） | 对应 `token_env` 默认值 |
+| `GRIMSEL_DELEGATION_TOKEN` | Delegation Permit（多 Agent 协作委托凭证，可选） | 对应 `delegation_env` 默认值 |
 | `GRIMSEL_TASK_ID` | 委托任务 ID（可选） | 仅通过环境变量传入 |
 | `GRIMSEL_CONVERSATION_ID` | 会话关联 ID（可选） | OpenHands 默认读取 `OPENHANDS_CONVERSATION_ID` |
 | `GRIMSEL_HEARTBEAT_INTERVAL_SECS` | 心跳间隔（秒） | `15`（须为正整数） |

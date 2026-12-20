@@ -14,13 +14,22 @@ Use it in two ways:
 - **Standalone local mode**: Enforce local [Dogwood](https://github.com/dogwood-policy/dogwood) (`policy.dw`) policies on a single machine via the `box` CLI or `strands-box`.
 - **Grimsel control-plane mode**: Connect to [Grimsel](https://github.com/liusmycroft/grimsel) for centralized policy decisions, dynamic policy updates, audit logging, multi-agent delegation, cross-agent taint tracking, and turnkey integrations for **OpenHands** and **Paseo**.
 
-## How It Works
+## Architecture & How It Works
 
-![Grimsel Box isolates an agent inside an OS sandbox and mediates file, command, network, and MCP requests against policy.](docs/cli/images/how-box-works.png)
+![Grimsel Box Architecture](docs/assets/architecture-en.svg)
 
-- **OS-level containment & phantom credentials**: Isolates the agent using Linux user/mount/PID/network namespaces with seccomp-BPF, or macOS Seatbelt on Apple silicon. Real API keys stay outside the sandbox and are injected at the egress gateway via phantom tokens only on policy-permitted requests.
-- **Local vs. remote policy evaluation**: Without remote settings, Grimsel Box evaluates local `policy.dw` files directly. When `[grimsel]` or `GRIMSEL_URL` is configured, decisions and auditing are delegated to the Grimsel control plane (no local `policy.dw` required), failing closed if the control plane is unreachable.
-- **Secure Docker Socket Proxy (`grimsel-docker-proxy`)**: For container platforms such as OpenHands in local Docker mode, proxies Docker API requests so nested-sandbox options and per-sandbox Grimsel tokens are applied only to matched Grimsel sandbox containers without exposing the host Docker socket directly.
+Grimsel Box organizes runtime sandboxing and policy enforcement into three layers from user applications and scenarios down to OS containment:
+
+- **Apps & Scenarios (`box` CLI / Host Integrations)**: Supports standalone local execution via the interactive `box` CLI, centralized governance connected to Grimsel, turnkey integrations for **OpenHands** and **Paseo**, and templates for mainstream coding agents.
+- **Core Services (`strands-box` / `grimsel-docker-proxy`)**: Runs the headless sandbox runtime to mediate filesystem, shell/Python, L4 network / L7 HTTP, and MCP tool calls outside the agent process before execution. Real API keys stay outside the sandbox and are injected at the egress gateway via placeholder tokens only on policy-permitted requests. Evaluates local `policy.dw` standalone, or delegates decisions and auditing to the Grimsel control plane when `[grimsel]` or `GRIMSEL_URL` is set (fail-closed if unreachable). In container platforms such as OpenHands in local Docker mode, `grimsel-docker-proxy` applies nested-sandbox options and per-sandbox `Agent Key` issuance/revocation only to matched Grimsel sandbox containers without exposing the host Docker socket directly.
+- **Infrastructure & Foundation**: Built on Linux user/mount/PID/network namespaces with seccomp-BPF (plus optional native filesystem policy), macOS Seatbelt on Apple silicon, the official Dogwood policy engine, and Docker Compose v2 / Kubernetes 1.33+ with read-only (`:ro`) outbox mounting for external review.
+
+## How the Three Components Work Together
+
+![Grimsel Three-Component Collaboration](docs/assets/collaboration-en.svg)
+
+- **Pre-Rollout Verification Loop (`Grimsel ↔ Grimsel Analyzer`)**: Before any Global Registry or `.dw` policy change takes effect, **Grimsel** compiles an immutable Security Model Bundle (`model_hash`) and **Grimsel Analyzer** verifies it via `GET /v1/verification/bundle` with `cvc5` SMT proofs, blocking privilege escalation and exfiltration defects prior to rollout.
+- **Runtime Enforcement Loop (`Grimsel ↔ Grimsel Box`)**: Every filesystem, shell, network, HTTP, and MCP action inside **Grimsel Box** is intercepted outside the agent process and authorized by `dbox-server` (`POST /v1/decide`) using a scoped `Agent Key` and optional `Delegation Permit`. Decisions are enforced fail-closed, execution results and file digests are reported back (`POST /v1/record`), and optional `dbox-redactor` scans mounted `:ro` outbox files to release approved handoffs via `POST /v1/taint/declassify`.
 
 ## Build from Source
 
@@ -120,8 +129,8 @@ Common environment variables:
 | `GRIMSEL_URL` | Control-plane base URL (`http://` or `https://`) | Activates remote mode when set |
 | `GRIMSEL_AGENT_ID` | Agent identity reported to Grimsel | `[grimsel].agent_id` or box `name` |
 | `GRIMSEL_GROUP_ID` | Policy group / scope | `"default"` |
-| `GRIMSEL_SCOPED_TOKEN` | Scoped bearer token (env-only) | Referenced by `token_env` |
-| `GRIMSEL_DELEGATION_TOKEN` | Multi-agent delegation token (optional) | Referenced by `delegation_env` |
+| `GRIMSEL_SCOPED_TOKEN` | Agent Key (scoped bearer credential, env-only) | Referenced by `token_env` |
+| `GRIMSEL_DELEGATION_TOKEN` | Delegation Permit (multi-agent handoff credential, optional) | Referenced by `delegation_env` |
 | `GRIMSEL_TASK_ID` | Delegation task ID (optional) | Environment-only |
 | `GRIMSEL_CONVERSATION_ID` | Conversation correlation ID (optional) | OpenHands uses `OPENHANDS_CONVERSATION_ID` |
 | `GRIMSEL_HEARTBEAT_INTERVAL_SECS` | Heartbeat interval in seconds | `15` (must be `> 0`) |
