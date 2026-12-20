@@ -126,7 +126,7 @@ jobs:
           printf '%s\n' "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.key }}.digest"
 
       - name: Upload image digest artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: digest-${{ matrix.key }}
           path: digests/${{ matrix.key }}.digest
@@ -217,7 +217,7 @@ jobs:
             --force
 
       - name: Upload runtime bundle tarball
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: runtime-${{ matrix.platform }}
           path: dist/grimsel-box-runtime-${{ matrix.platform }}.tar.gz
