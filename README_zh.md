@@ -1,8 +1,13 @@
 # Grimsel Box
 
-[English](README.md) | 简体中文
+[![Website](https://img.shields.io/badge/Website-grimselstack.com-2563eb.svg)](https://grimselstack.com)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
+[English](README.md) | 简体中文 | [项目官网 (grimselstack.com)](https://grimselstack.com)
 
 **面向 AI 编程 Agent 的操作系统级安全沙箱运行时，支持单机本地策略与 [Grimsel](https://github.com/liusmycroft/grimsel) 集中式控制面治理。**
+
+项目概览与架构介绍见 [Grimsel 官网（grimselstack.com）](https://grimselstack.com)。
 
 > **Apache-2.0 归属声明**：Grimsel Box 基于 [Strands Box](https://github.com/strands-agents/box)（Apache License 2.0）扩展改造，原始许可证条款与版权声明保留在 [LICENSE](LICENSE) 与 [NOTICE](NOTICE) 中。
 
@@ -157,6 +162,6 @@ cargo test -p strands-box --test site_manifest --all-features
 
 ## 生态项目、文档与致谢
 
-- **Grimsel 生态**：[Grimsel](https://github.com/liusmycroft/grimsel)（集中式控制面）· [Grimsel Analyzer](https://github.com/liusmycroft/grimsel-analyzer)（静态策略分析器）· [Grimsel Box](https://github.com/liusmycroft/grimsel-box)（安全沙箱运行时）· [grimsel.dev](https://grimsel.dev)
+- **Grimsel 生态**：[Grimsel](https://github.com/liusmycroft/grimsel)（集中式控制面）· [Grimsel Analyzer](https://github.com/liusmycroft/grimsel-analyzer)（静态策略分析器）· [Grimsel Box](https://github.com/liusmycroft/grimsel-box)（安全沙箱运行时）· [grimselstack.com](https://grimselstack.com)
 - **Box 本地参考文档**：[Box CLI 指南](docs/cli/README.md) · [Box Core 指南](docs/user/README.md) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 - **许可证与上游归属**：采用 **Apache-2.0** 协议（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)），基于上游 [Strands Box](https://github.com/strands-agents/box) 构建，并使用官方 [Dogwood](https://github.com/dogwood-policy/dogwood) 策略语言与引擎。

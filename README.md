@@ -1,8 +1,13 @@
 # Grimsel Box
 
-English | [简体中文](README_zh.md)
+[![Website](https://img.shields.io/badge/Website-grimselstack.com-2563eb.svg)](https://grimselstack.com)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
+English | [简体中文](README_zh.md) | [Website (grimselstack.com)](https://grimselstack.com)
 
 **OS-level security sandbox runtime for AI coding agents, supporting standalone local policies and centralized governance with [Grimsel](https://github.com/liusmycroft/grimsel).**
+
+Explore the architecture, guides, and live overview at [grimselstack.com](https://grimselstack.com).
 
 > **Apache-2.0 Attribution**: Grimsel Box is extended from [Strands Box](https://github.com/strands-agents/box) (Apache License 2.0). Original license terms and copyright notices are preserved in [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
@@ -157,6 +162,6 @@ cargo test -p strands-box --test site_manifest --all-features
 
 ## Ecosystem, Documentation & Attribution
 
-- **Grimsel Ecosystem**: [Grimsel](https://github.com/liusmycroft/grimsel) (control plane) · [Grimsel Analyzer](https://github.com/liusmycroft/grimsel-analyzer) (static policy analyzer) · [Grimsel Box](https://github.com/liusmycroft/grimsel-box) (sandbox runtime) · [grimsel.dev](https://grimsel.dev)
+- **Grimsel Ecosystem**: [Grimsel](https://github.com/liusmycroft/grimsel) (control plane) · [Grimsel Analyzer](https://github.com/liusmycroft/grimsel-analyzer) (static policy analyzer) · [Grimsel Box](https://github.com/liusmycroft/grimsel-box) (sandbox runtime) · [grimselstack.com](https://grimselstack.com)
 - **Box Reference Docs**: [Box CLI Guide](docs/cli/README.md) · [Box Core Guide](docs/user/README.md) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 - **License & Upstream**: Licensed under **Apache-2.0** ([LICENSE](LICENSE), [NOTICE](NOTICE)). Built upon [Strands Box](https://github.com/strands-agents/box) and the official [Dogwood](https://github.com/dogwood-policy/dogwood) policy language and engine.
