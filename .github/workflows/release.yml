@@ -76,13 +76,13 @@ jobs:
             needs_grimsel: false
     steps:
       - name: Checkout grimsel-box
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: grimsel-box
 
       - name: Checkout sibling liusmycroft/grimsel as grimsel
         if: matrix.needs_grimsel
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: liusmycroft/grimsel
           path: grimsel
@@ -169,12 +169,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout grimsel-box
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: grimsel-box
 
       - name: Checkout sibling liusmycroft/grimsel as grimsel
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: liusmycroft/grimsel
           path: grimsel
