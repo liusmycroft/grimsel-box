@@ -419,10 +419,15 @@ async fn run_l7_legs(
         &allow_reason,
         correlation.clone(),
     );
-    // A tool call's reply goes to the request permit's observer once it has reached the workload.
+    // An MCP act call's reply goes to the request permit's observer once it has reached the workload.
     let reply_observer = mcp_target
         .as_ref()
-        .filter(|(_, target)| target.method() == "tools/call")
+        .filter(|(_, target)| {
+            matches!(
+                target.method(),
+                "tools/call" | "prompts/get" | "resources/read"
+            )
+        })
         .and_then(|_| {
             let request_id = serde_json::from_slice::<serde_json::Value>(&req.body)
                 .ok()

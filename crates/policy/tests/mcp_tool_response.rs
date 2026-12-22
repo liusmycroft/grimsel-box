@@ -104,6 +104,9 @@ fn call_ending(
                 tool: Some(tool),
                 prompt: None,
                 uri: None,
+                is_error: false,
+                outcome: None,
+                content_sha256: None,
             },
         )
         .expect("the coarse response records");

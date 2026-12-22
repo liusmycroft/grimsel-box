@@ -116,6 +116,14 @@ impl RequestSchema {
         self.tool_actions.contains(action)
     }
 
+    pub(crate) fn cedar(&self) -> &cedar_policy::Schema {
+        &self.cedar
+    }
+
+    pub(crate) fn tool_inputs(&self) -> &crate::mcp_input::ToolInputs {
+        &self.tool_inputs
+    }
+
     /// Retains the selected output schema and conformed input until the reply arrives.
     pub(crate) fn pending_tool_response(
         &self,
@@ -1106,6 +1114,8 @@ impl DogwoodEngine {
         response: crate::PendingToolResponse,
         reply: crate::McpReply,
         structured: Option<&serde_json::Value>,
+        outcome: Option<&str>,
+        content_sha256: Option<&str>,
     ) -> Result<(), PolicyError> {
         let crate::outcome::PendingToolResponseData {
             request_id,
@@ -1117,14 +1127,24 @@ impl DogwoodEngine {
         self.verify_request_id(&request_id)?;
         let mut output = vec![(attr::REPLY, Value::String(reply.eid().to_string()))];
         // Only a result carries the tool's declared output; an error result's content is not it.
-        if reply == crate::McpReply::Result
-            && let Some(structured) = structured
-            && let Some(projected) = identity
-                .cedar_uid()
-                .ok()
-                .and_then(|action| output_schema.project_output(&action, structured))
-        {
-            output.push((attr::STRUCTURED, json_value(&projected)));
+        if reply == crate::McpReply::Result {
+            if let Some(outcome) = outcome {
+                output.push((attr::OUTCOME, Value::String(outcome.to_string())));
+            }
+            if let Some(content_sha256) = content_sha256 {
+                output.push((
+                    attr::CONTENT_SHA256,
+                    Value::String(content_sha256.to_string()),
+                ));
+            }
+            if let Some(structured) = structured
+                && let Some(projected) = identity
+                    .cedar_uid()
+                    .ok()
+                    .and_then(|action| output_schema.project_output(&action, structured))
+            {
+                output.push((attr::STRUCTURED, json_value(&projected)));
+            }
         }
         self.record_outcome_with_schema(
             with_request_id(
@@ -3111,7 +3131,7 @@ fn with_input(mut builder: EventBuilder, input: Value) -> EventBuilder {
 
 /// A `serde_json::Value` as a dogwood `Value`, matching Cedar's JSON typing. An integer maps to
 /// `Int`; a non-integer number keeps its text as a `Decimal`, since dogwood has no float.
-fn json_value(value: &serde_json::Value) -> Value {
+pub(crate) fn json_value(value: &serde_json::Value) -> Value {
     match value {
         serde_json::Value::Null => Value::Null,
         serde_json::Value::Bool(value) => Value::Bool(*value),
@@ -3197,7 +3217,10 @@ fn outcome_kind(outcome: &Outcome<'_>) -> &'static str {
             }
         }
         // Terminal and indeterminate MCP outcomes are responses, with no claim of tool success.
-        Outcome::Mcp { .. } => KIND_RESPONSE,
+        Outcome::Mcp { is_error: true, .. } => KIND_ERROR,
+        Outcome::Mcp {
+            is_error: false, ..
+        } => KIND_RESPONSE,
     }
 }
 
@@ -3532,6 +3555,24 @@ fn output_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
         Outcome::Connect { connected, .. } => vec![(attr::CONNECTED, Value::Bool(*connected))],
         // A host that did not resolve opened no socket.
         Outcome::Unresolved { .. } => vec![(attr::CONNECTED, Value::Bool(false))],
+        Outcome::Mcp {
+            is_error: false,
+            outcome,
+            content_sha256,
+            ..
+        } => {
+            let mut fields = Vec::new();
+            if let Some(outcome) = outcome {
+                fields.push((attr::OUTCOME, Value::String((*outcome).to_string())));
+            }
+            if let Some(content_sha256) = content_sha256 {
+                fields.push((
+                    attr::CONTENT_SHA256,
+                    Value::String((*content_sha256).to_string()),
+                ));
+            }
+            fields
+        }
         _ => Vec::new(),
     }
 }
@@ -4481,13 +4522,16 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
                 tool: Some("reset"),
                 prompt: None,
                 uri: None,
+                is_error: false,
+                outcome: None,
+                content_sha256: None,
             },
         );
         assert!(
             matches!(coarse, Err(PolicyError::OutcomeKept(_))),
             "a refused coarse outcome is kept, not lost: {coarse:?}"
         );
-        let tool = engine.observe_tool_response(pending, crate::McpReply::Result, None);
+        let tool = engine.observe_tool_response(pending, crate::McpReply::Result, None, None, None);
         assert!(
             matches!(tool, Err(PolicyError::OutcomeKept(_))),
             "the tool leg queues behind it: {tool:?}"

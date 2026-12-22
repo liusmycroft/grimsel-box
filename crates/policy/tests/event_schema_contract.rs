@@ -210,25 +210,37 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
         ("resources/read", None, None, Some("file:///workspace/file")),
         ("tools/list", None, None, None),
     ] {
-        record_operation(
-            &engine,
-            Request::McpCall {
-                server: "catalog",
-                method,
-                tool,
-                prompt,
-                uri,
-                arguments: None,
-            },
-            Outcome::Mcp {
-                server: "catalog",
-                method,
-                tool,
-                prompt,
-                uri,
-            },
-            &mut identifiers,
-        );
+        for (is_error, outcome, content_sha256) in [
+            (
+                false,
+                Some("ok"),
+                Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            ),
+            (true, None, None),
+        ] {
+            record_operation(
+                &engine,
+                Request::McpCall {
+                    server: "catalog",
+                    method,
+                    tool,
+                    prompt,
+                    uri,
+                    arguments: None,
+                },
+                Outcome::Mcp {
+                    server: "catalog",
+                    method,
+                    tool,
+                    prompt,
+                    uri,
+                    is_error,
+                    outcome,
+                    content_sha256,
+                },
+                &mut identifiers,
+            );
+        }
     }
     // Typed tools use a separate raw-input builder. Their decision event is currently the
     // only server-namespaced producer; completions belong to the coarse mcp:call admission.
@@ -324,12 +336,14 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
             }
             match signature.kind() {
                 "response" => true,
-                // These actions can fail before an effect. Shell exit errors, MCP server errors,
-                // and failed connects are completed responses, so those declared error kinds have
-                // no public producer.
+                // These actions can fail with an error event. Shell exit codes and failed connects
+                // are completed responses, so those declared error kinds have no public producer.
                 "error" => {
                     signature.action().starts_with("fs:")
-                        || matches!(signature.action(), "http:request" | "websocket:connect")
+                        || matches!(
+                            signature.action(),
+                            "http:request" | "websocket:connect" | "mcp:call"
+                        )
                 }
                 other => panic!("new event kind {other} needs producer coverage"),
             }

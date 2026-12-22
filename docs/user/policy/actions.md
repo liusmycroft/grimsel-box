@@ -343,8 +343,8 @@ What each caller records as a response:
 | `http:request` | When the upstream response completes, fails, or reaches its deadline, once per exchange | `status`: the upstream's reply status, when received |
 | `shell:exec`, `shell:spawn` | When the command ends | `status`: the exit status. When a signal ends the command, `status` is `128` plus the signal number. |
 | A tool grammar action, `Tool::<name>::Action::"<action>"` | When a program the Shell started ends | `status`, as on `shell:spawn` |
-| `mcp:call` | For `tools/call`, `prompts/get`, and `resources/read`: when the call completes or ends indeterminately over stdio, or when the upstream response completes, fails, or reaches its deadline over HTTP | none |
-| A per-tool action, `<server>::Action::"<tool>"` | Beside each `mcp:call::response` for a `tools/call` that the per-tool action decided and allowed. Its `input` is the call's arguments, as its `::request` recorded them | `reply`, a string: `result`, `tool_error`, or `protocol_error` for the server's answer; `cancelled`; or `indeterminate` when the connection ended, when the reply only accepted an MCP task or asked for input (`resultType` other than `complete`), or when Box couldn't read an http reply in full (over 16 MiB, compressed, or cut off). `structured`, when the tool declares an `outputSchema` and the reply is a `result`: the reply's `structuredContent`, keeping only the fields the `outputSchema` declares, converted like `input`. An optional field that doesn't match its declared type is left out. Box records no `structured` when a required field doesn't match |
+| `mcp:call` | For `tools/call`, `prompts/get`, and `resources/read`: records `mcp:call::response` when the upstream returns a valid JSON-RPC `result` (with `isError` absent or `false`), or ends indeterminately in local mode; records `mcp:call::error` when the upstream returns HTTP status `>= 400`, a JSON-RPC `error`, `result.isError == true`, or a malformed or incomplete HTTP reply | `outcome?` (String: `result.structuredContent.status` when a non-empty string, otherwise `"ok"`) and `content_sha256?` (String: lowercase hex SHA-256 digest of the response content) on `mcp:call::response`; none on `mcp:call::error` |
+| A per-tool action, `<server>::Action::"<tool>"` | Beside each `mcp:call` outcome for a `tools/call` that the per-tool action decided and allowed. Its `input` is the call's arguments, as its `::request` recorded them. In remote PDP mode, only a valid JSON-RPC `result` (`isError` absent or `false`) records `::response`, while tool errors, protocol errors, HTTP `>= 400`, and malformed or incomplete replies record `::error` with no `output` | `reply`, a string: `result`, `tool_error`, or `protocol_error` for the server's answer; `cancelled`; or `indeterminate` when the connection ended, when the reply only accepted an MCP task or asked for input (`resultType` other than `complete`), or when Box couldn't read an HTTP reply in full (over 16 MiB, compressed, or cut off). `outcome?` and `content_sha256?`, as on `mcp:call::response`, when `reply` is `result`. `structured`, when the tool declares an `outputSchema` and the reply is a `result`: the reply's `structuredContent`, keeping only the fields the `outputSchema` declares, converted like `input`. An optional field that doesn't match its declared type is left out. Box records no `structured` when a required field doesn't match |
 
 In the Shell, a write (a redirect, `tee`, or `cp`) records `descriptor_issued` when it opens its
 file, so a rule about a write to a path sees it before the write ends. When the file closes, the
@@ -360,8 +360,13 @@ host folder records `descriptor_issued` too, and nothing when it closes. A time 
 In Python, `open()` in a mode that writes or appends records `descriptor_issued` too, and `"w"`
 empties the file at that point. Each write on the handle then records `completed`.
 
-An MCP outcome is always a response, so Box never records `mcp:call::error` or a per-tool
-`::error`. The load refuses a `when temporal` clause that names one, because it could never match.
+An upstream MCP failure (HTTP status `>= 400`, JSON-RPC `error`, `result.isError == true`, or a
+malformed/incomplete HTTP reply) records `mcp:call::error` (and per-tool `::error` in remote PDP
+mode), while a valid `result` records `mcp:call::response` carrying `McpCallOutput`
+(`outcome?` and `content_sha256?`). Local Dogwood mode continues to record per-tool `::response`
+with `output.reply` (`result`, `tool_error`, `protocol_error`, `cancelled`, or `indeterminate`).
+In remote PDP mode (`[grimsel]`), per-process task correlation reads the environment variable named
+by `task_id_env` (default `GRIMSEL_TASK_ID`) alongside `token_env` and `delegation_env`.
 A connect outcome is always a response too, so Box never records `net:connect::error`, and the load
 refuses a clause that names it. A rule that counts `net:connect::response` counts every connect,
 including one that failed. Name `::response{ output.connected: true }` to read only a socket that

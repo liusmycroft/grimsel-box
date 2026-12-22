@@ -303,6 +303,10 @@ pub(crate) mod attr {
     pub(crate) const STATUS: &str = "status";
     /// `context.output.reply` — how an MCP tool call ended.
     pub(crate) const REPLY: &str = "reply";
+    /// `context.output.outcome` — normalized reply outcome on `mcp:call` and per-tool responses.
+    pub(crate) const OUTCOME: &str = "outcome";
+    /// `context.output.content_sha256` — lowercase hex SHA-256 digest of the MCP response content.
+    pub(crate) const CONTENT_SHA256: &str = "content_sha256";
     /// A tool's declared `structuredContent`, on its own `::response`.
     pub(crate) const STRUCTURED: &str = "structured";
     /// `context.input.body_bytes` — HTTP body length (`http:request`).

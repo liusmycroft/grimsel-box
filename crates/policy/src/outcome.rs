@@ -161,7 +161,7 @@ pub enum Outcome<'a> {
         /// How the operation ended.
         result: FsResult,
     },
-    /// One terminal or indeterminate MCP call (`mcp:call::response`).
+    /// One terminal or indeterminate MCP call (`mcp:call::response` or `mcp:call::error`).
     Mcp {
         /// The MCP server name, from the operator's file.
         server: &'a str,
@@ -175,6 +175,14 @@ pub enum Outcome<'a> {
         prompt: Option<&'a str>,
         /// The resource uri a `resources/read` named, if any.
         uri: Option<&'a str>,
+        /// Whether the upstream call failed (HTTP status `>= 400`, JSON-RPC top-level `error`,
+        /// `result.isError == true`, or a malformed/incomplete non-result reply), selecting
+        /// `mcp:call::error`.
+        is_error: bool,
+        /// Normalized reply outcome on `mcp:call::response` (`output.outcome`).
+        outcome: Option<&'a str>,
+        /// Lowercase hex SHA-256 digest of the response content (`output.content_sha256`).
+        content_sha256: Option<&'a str>,
     },
 }
 
@@ -273,4 +281,61 @@ impl McpReply {
             Self::Indeterminate => "indeterminate",
         }
     }
+
+    /// Whether this reply represents an upstream tool or protocol error.
+    #[must_use]
+    pub fn is_error(self) -> bool {
+        matches!(self, Self::ToolError | Self::ProtocolError)
+    }
+
+    /// Extracts generic `(outcome, content_sha256)` metadata from a successful JSON-RPC MCP reply.
+    ///
+    /// `outcome` takes `result.structuredContent.status` when it is a non-empty string, and `"ok"`
+    /// otherwise. `content_sha256` is the lowercase hex SHA-256 digest of the serialized `result`
+    /// object (falling back to the full reply JSON if `result` is absent).
+    #[must_use]
+    pub fn extract_output(reply: &serde_json::Value) -> (String, String) {
+        extract_mcp_reply_output(reply)
+    }
+}
+
+/// Whether a JSON-RPC reply frame is structurally malformed (non-object `result`, missing
+/// `result`/`error`, or non-boolean `isError`) rather than a valid async MCP task response.
+#[cfg(feature = "egress-adapter")]
+pub(crate) fn is_malformed_mcp_reply(reply: &serde_json::Value) -> bool {
+    if reply.get("error").is_some() {
+        return false;
+    }
+    let Some(serde_json::Value::Object(result)) = reply.get("result") else {
+        return true;
+    };
+    if result.contains_key("task")
+        || result
+            .get("resultType")
+            .is_some_and(|kind| kind.as_str() != Some("complete"))
+    {
+        return false;
+    }
+    !matches!(
+        result.get("isError"),
+        None | Some(serde_json::Value::Bool(_))
+    )
+}
+
+/// Extracts generic `(outcome, content_sha256)` metadata from a successful JSON-RPC MCP reply.
+///
+/// `outcome` takes `result.structuredContent.status` when it is a non-empty string, and `"ok"`
+/// otherwise. `content_sha256` is the lowercase hex SHA-256 digest of the serialized `result`
+/// object (falling back to the full reply JSON if `result` is absent).
+pub(crate) fn extract_mcp_reply_output(reply: &serde_json::Value) -> (String, String) {
+    let outcome = reply
+        .pointer("/result/structuredContent/status")
+        .and_then(serde_json::Value::as_str)
+        .filter(|status| !status.is_empty())
+        .unwrap_or("ok")
+        .to_string();
+    let payload = reply.get("result").unwrap_or(reply);
+    let bytes = serde_json::to_vec(payload).unwrap_or_default();
+    let content_sha256 = dbox_proto::sha256_hex(&bytes);
+    (outcome, content_sha256)
 }

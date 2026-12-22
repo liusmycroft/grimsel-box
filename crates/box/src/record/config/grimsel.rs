@@ -16,6 +16,8 @@ use crate::error::ConfigError;
 pub(crate) const DEFAULT_TOKEN_ENV: &str = "GRIMSEL_SCOPED_TOKEN";
 /// Default environment variable carrying the chained-HMAC delegation token.
 pub(crate) const DEFAULT_DELEGATION_ENV: &str = "GRIMSEL_DELEGATION_TOKEN";
+/// Default environment variable carrying the task identifier.
+pub(crate) const DEFAULT_TASK_ID_ENV: &str = "GRIMSEL_TASK_ID";
 /// Default environment variable carrying the orchestrator conversation ID.
 pub(crate) const DEFAULT_CONVERSATION_ID_ENV: &str = "OPENHANDS_CONVERSATION_ID";
 /// Default heartbeat interval in seconds.
@@ -48,6 +50,9 @@ pub(crate) struct GrimselConfig {
     /// Environment variable name holding the delegation token (default: `GRIMSEL_DELEGATION_TOKEN`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) delegation_env: Option<String>,
+    /// Environment variable name holding the task identifier (default: `GRIMSEL_TASK_ID`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) task_id_env: Option<String>,
     /// Environment variable name holding the conversation ID (default: `OPENHANDS_CONVERSATION_ID`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) conversation_id_env: Option<String>,
@@ -73,6 +78,7 @@ impl GrimselConfig {
             ("group_id", &self.group_id),
             ("token_env", &self.token_env),
             ("delegation_env", &self.delegation_env),
+            ("task_id_env", &self.task_id_env),
             ("conversation_id_env", &self.conversation_id_env),
         ] {
             if let Some(raw) = value
@@ -241,7 +247,13 @@ pub(crate) fn resolve_with(
         .or_else(|| non_empty_env(&env_get, DEFAULT_DELEGATION_ENV))
         .or_else(|| non_empty_env(&env_get, "DBOX_DELEGATION_TOKEN"));
 
-    let task_id = non_empty_env(&env_get, "GRIMSEL_TASK_ID")
+    let task_id_env_name = declared
+        .and_then(|cfg| cfg.task_id_env.as_deref())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_TASK_ID_ENV);
+    let task_id = non_empty_env(&env_get, task_id_env_name)
+        .or_else(|| non_empty_env(&env_get, DEFAULT_TASK_ID_ENV))
         .or_else(|| non_empty_env(&env_get, "DBOX_TASK_ID"));
 
     let conversation_env_name = declared
@@ -394,6 +406,7 @@ mod tests {
             group_id: Some("toml-group".to_string()),
             token_env: Some("CUSTOM_TOKEN_VAR".to_string()),
             delegation_env: Some("CUSTOM_DELEG_VAR".to_string()),
+            task_id_env: None,
             conversation_id_env: Some("CUSTOM_CONV_VAR".to_string()),
             heartbeat_interval_secs: Some(20),
             timeout_secs: Some(9),
@@ -504,5 +517,68 @@ mod tests {
             "Debug leaked delegation token: {dbg}"
         );
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn independent_role_processes_resolve_isolated_identities_and_envelopes() {
+        let role_a_toml = GrimselConfig {
+            url: Some("http://127.0.0.1:8080".to_string()),
+            agent_id: Some("role-a".to_string()),
+            group_id: Some("workspace-1".to_string()),
+            task_id_env: Some("ROLE_A_TASK_ID".to_string()),
+            ..Default::default()
+        };
+        role_a_toml.validate().expect("role a config valid");
+
+        let role_b_toml = GrimselConfig {
+            url: Some("http://127.0.0.1:8080".to_string()),
+            agent_id: Some("role-b".to_string()),
+            group_id: Some("workspace-1".to_string()),
+            ..Default::default()
+        };
+        role_b_toml.validate().expect("role b config valid");
+
+        let env_a = env_map(&[
+            ("GRIMSEL_AGENT_ID", "agent-alpha"),
+            ("GRIMSEL_SCOPED_TOKEN", "scoped-alpha"),
+            ("GRIMSEL_DELEGATION_TOKEN", "deleg-alpha"),
+            ("ROLE_A_TASK_ID", "task-alpha"),
+            ("GRIMSEL_BOX_DIR", "/var/lib/box/alpha"),
+        ]);
+        let env_b = env_map(&[
+            ("GRIMSEL_AGENT_ID", "agent-beta"),
+            ("GRIMSEL_SCOPED_TOKEN", "scoped-beta"),
+            ("GRIMSEL_DELEGATION_TOKEN", "deleg-beta"),
+            ("GRIMSEL_TASK_ID", "task-beta"),
+            ("GRIMSEL_BOX_DIR", "/var/lib/box/beta"),
+        ]);
+
+        let resolved_a = resolve_with(Some(&role_a_toml), "fallback-a", None, &env_a)
+            .expect("resolve a")
+            .expect("active a");
+        let resolved_b = resolve_with(Some(&role_b_toml), "fallback-b", None, &env_b)
+            .expect("resolve b")
+            .expect("active b");
+
+        let cfg_a = resolved_a.as_remote_config();
+        let cfg_b = resolved_b.as_remote_config();
+        assert_eq!(cfg_a.agent_id, "agent-alpha");
+        assert_eq!(cfg_a.auth_token.as_deref(), Some("scoped-alpha"));
+        assert_eq!(cfg_a.delegation_token.as_deref(), Some("deleg-alpha"));
+        assert_eq!(cfg_a.task_id.as_deref(), Some("task-alpha"));
+
+        assert_eq!(cfg_b.agent_id, "agent-beta");
+        assert_eq!(cfg_b.auth_token.as_deref(), Some("scoped-beta"));
+        assert_eq!(cfg_b.delegation_token.as_deref(), Some("deleg-beta"));
+        assert_eq!(cfg_b.task_id.as_deref(), Some("task-beta"));
+
+        assert_eq!(
+            resolve_effective_box_dir_with(Path::new("/default/a"), true, &env_a),
+            PathBuf::from("/var/lib/box/alpha")
+        );
+        assert_eq!(
+            resolve_effective_box_dir_with(Path::new("/default/b"), true, &env_b),
+            PathBuf::from("/var/lib/box/beta")
+        );
     }
 }

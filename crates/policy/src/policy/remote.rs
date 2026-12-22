@@ -9,26 +9,30 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use dbox_proto::{
     ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_NET_CONNECT, ACTION_SHELL_EXEC,
-    ACTION_SHELL_SPAWN, ACTION_WEBSOCKET_CONNECT, DecideResponse, DecisionKind,
+    ACTION_SHELL_SPAWN, ACTION_WEBSOCKET_CONNECT, DecideResponse, DecisionKind, Event,
     FS_RESPONSE_RESULT_TYPE, FileObjectMeta, HeartbeatRequest, KIND_ERROR, KIND_REQUEST,
-    KIND_RESPONSE, NodeIdentity, RequestEnvelope, Value, build_event, clamp_len, entity_value,
-    normalize_lexical_path,
+    KIND_RESPONSE, NodeIdentity, PRINCIPAL_TYPE, RESOURCE_TYPE, RequestEnvelope, Value,
+    build_event, clamp_len, entity_value, normalize_lexical_path,
 };
 
 use super::SchemaStage;
 use crate::budget::{self, RuntimeCacheGrant};
+use crate::dogwood::{RequestSchema, json_value};
 use crate::outcome::Delivery;
 use crate::pdp_client::{
     ClientError, PdpClient, PdpClientConfig, RecordError, redact_secret_tokens,
 };
 use crate::request::{ActionRequest, FsOperation, Principal, Request, RequestId, RequestLease};
-use crate::schema::{ActionIdentity, GovernedBox, attr, fs_action_id, fs_operation_entity};
+use crate::schema::{
+    ActionIdentity, GovernedBox, attr, composed_action_schema, fs_action_id, fs_operation_entity,
+    to_cedar_input_request,
+};
 use crate::{
     Decision, DenyReason, FsResult, McpReply, Outcome, PendingToolResponse, Policy,
     PolicyAttribution, PolicyError, PolicyStagingError, RuleId,
@@ -273,6 +277,11 @@ impl PolicyGenerations {
     }
 }
 
+struct RemoteServerSchema {
+    fragment: Arc<str>,
+    request_schema: Arc<RequestSchema>,
+}
+
 /// Remote policy authority delegating decisions, history recording, IFC, and heartbeats to
 /// `grimsel`.
 pub(super) struct RemoteAuthority {
@@ -280,6 +289,7 @@ pub(super) struct RemoteAuthority {
     identity: NodeIdentity,
     request_scope: Arc<()>,
     in_flight: Arc<Mutex<InFlightTable>>,
+    mcp_schemas: RwLock<BTreeMap<String, Arc<RemoteServerSchema>>>,
     log_only: bool,
     generations: Arc<PolicyGenerations>,
     heartbeat_stop: Arc<(Mutex<bool>, Condvar)>,
@@ -341,6 +351,7 @@ impl RemoteAuthority {
             identity,
             request_scope: Arc::new(()),
             in_flight: Arc::new(Mutex::new(InFlightTable::default())),
+            mcp_schemas: RwLock::new(BTreeMap::new()),
             log_only: false,
             generations,
             heartbeat_stop,
@@ -598,14 +609,74 @@ impl RemoteAuthority {
         Ok(())
     }
 
+    fn cache_mcp_schema(
+        &self,
+        server: &str,
+        fragment: String,
+        action_schema: crate::schema::ActionSchema,
+    ) -> SchemaStage {
+        let compiled = Arc::new(RemoteServerSchema {
+            fragment: Arc::from(fragment),
+            request_schema: Arc::new(RequestSchema::from(action_schema)),
+        });
+        let mut guard = self
+            .mcp_schemas
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(server.to_string(), compiled);
+        SchemaStage::Accepted {
+            authority_ready: true,
+        }
+    }
+
     pub(super) fn stage_mcp_schema(
         &self,
-        _server: &str,
-        _fragment: String,
+        server: &str,
+        fragment: String,
     ) -> Result<SchemaStage, PolicyStagingError> {
-        Ok(SchemaStage::Accepted {
-            authority_ready: true,
-        })
+        if let Err(error) =
+            crate::mcp_schema::validate_mcp_schema_composition(&[(server, &fragment)])
+        {
+            return Ok(SchemaStage::Rejected {
+                reason: error.to_string(),
+            });
+        }
+        let action_schema = match composed_action_schema(&[], std::slice::from_ref(&fragment)) {
+            Ok(schema) => schema,
+            Err(error) => {
+                return Ok(SchemaStage::Rejected {
+                    reason: error.to_string(),
+                });
+            }
+        };
+        let expected_generation = match self.client.list_mcp_schemas() {
+            Ok(list) => {
+                if let Some(existing) = list.schemas.iter().find(|entry| entry.server == server)
+                    && mcp_schemas_semantically_equal(&existing.schema_cedar, &fragment)
+                {
+                    return Ok(self.cache_mcp_schema(server, fragment, action_schema));
+                }
+                Some(list.generation)
+            }
+            Err(ClientError::ServerError { status: 404, .. }) => None,
+            Err(error) => {
+                return Ok(SchemaStage::Rejected {
+                    reason: format!(
+                        "failed to inspect remote MCP schemas before staging {server:?}: {}",
+                        self.client.redact(&error.to_string())
+                    ),
+                });
+            }
+        };
+        if let Err(error) =
+            self.client
+                .put_mcp_schema_if_generation(server, &fragment, expected_generation)
+        {
+            return Ok(SchemaStage::Rejected {
+                reason: self.client.redact(&error.to_string()),
+            });
+        }
+        Ok(self.cache_mcp_schema(server, fragment, action_schema))
     }
 
     pub(super) fn finish_mcp_discovery(&self) -> Result<Vec<String>, PolicyStagingError> {
@@ -614,29 +685,234 @@ impl RemoteAuthority {
 
     pub(super) fn refine_tool_call(
         &self,
-        _governed: &GovernedBox,
-        _principal: &Principal,
-        _request: &Request<'_>,
-        _identity: &ActionIdentity,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: &Request<'_>,
+        identity: &ActionIdentity,
     ) -> (Decision, Option<PendingToolResponse>) {
-        (
-            Decision::Allow {
-                rule: RuleId::default_deny(),
-                attribution: Vec::new(),
-                resource: String::new(),
-                would_deny: None,
+        let Request::McpCall { server, .. } = request else {
+            return (Decision::internal_fault(), None);
+        };
+        let schema = self
+            .mcp_schemas
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(*server)
+            .map(|entry| Arc::clone(&entry.request_schema));
+        match schema {
+            Some(schema) => {
+                self.refine_tool_call_in_schema(governed, principal, request, identity, &schema)
+            }
+            None => {
+                diagnostics::diag!(
+                    P0202,
+                    "remote MCP server {server:?} has no staged tool schema; denying"
+                );
+                (Decision::internal_fault(), None)
+            }
+        }
+    }
+
+    pub(super) fn refine_tool_call_with_schema(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: &Request<'_>,
+        identity: &ActionIdentity,
+        server: &str,
+        fragment: &Arc<str>,
+    ) -> (Decision, Option<PendingToolResponse>) {
+        let cached = self
+            .mcp_schemas
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(server)
+            .filter(|entry| entry.fragment.as_ref() == fragment.as_ref())
+            .map(|entry| Arc::clone(&entry.request_schema));
+        let schema = match cached {
+            Some(schema) => schema,
+            None => match composed_action_schema(&[], &[fragment.to_string()]) {
+                Ok(action_schema) => Arc::new(RequestSchema::from(action_schema)),
+                Err(error) => {
+                    diagnostics::diag!(
+                        P0202,
+                        "remote MCP schema compilation failed: {error}; denying"
+                    );
+                    return (Decision::internal_fault(), None);
+                }
             },
+        };
+        self.refine_tool_call_in_schema(governed, principal, request, identity, &schema)
+    }
+
+    fn refine_tool_call_in_schema(
+        &self,
+        _governed: &GovernedBox,
+        principal: &Principal,
+        request: &Request<'_>,
+        identity: &ActionIdentity,
+        request_schema: &RequestSchema,
+    ) -> (Decision, Option<PendingToolResponse>) {
+        let (
+            Request::McpCall {
+                arguments: Some(arguments),
+                ..
+            },
+            ActionIdentity::McpTool { namespace, tool },
+        ) = (request, identity)
+        else {
+            return (Decision::internal_fault(), None);
+        };
+        let Ok(action) = identity.cedar_uid() else {
+            return (Decision::internal_fault(), None);
+        };
+        if !request_schema.declares_tool_action(&action) {
+            return (Decision::no_match(), None);
+        }
+        let conformed = match request_schema.tool_inputs().conform(&action, arguments) {
+            Ok(Some(conformed)) => conformed,
+            Ok(None) => (*arguments).clone(),
+            Err(error) => {
+                diagnostics::diag!(
+                    P0202,
+                    "remote MCP tool arguments failed schema conformance: {error}; denying"
+                );
+                return (Decision::internal_fault(), None);
+            }
+        };
+        if let Err(error) =
+            to_cedar_input_request(principal, identity, &conformed, request_schema.cedar())
+        {
+            diagnostics::diag!(
+                P0202,
+                "remote MCP tool arguments failed Cedar validation: {error}; denying"
+            );
+            return (Decision::internal_fault(), None);
+        }
+
+        let remote_request_id = self.client.next_request_id(&self.identity.agent_id);
+        let input_value = json_value(&conformed);
+        let event = build_tool_event(
+            &self.identity,
+            namespace,
+            tool,
+            KIND_REQUEST,
+            &remote_request_id,
+            &input_value,
             None,
-        )
+        );
+
+        let deadline = budget::call_deadline();
+        match self
+            .client
+            .decide_with_envelope_until(&event, None, deadline)
+        {
+            Ok(resp) => {
+                let (decision, request_id) =
+                    self.map_decide_response(resp, remote_request_id, None, None);
+                let pending = request_id.filter(|_| decision.is_allow()).map(|id| {
+                    request_schema.pending_tool_response(id, identity.clone(), input_value)
+                });
+                (decision, pending)
+            }
+            Err(err) => {
+                if deadline.is_some() && matches!(err, ClientError::Timeout(_)) {
+                    budget::note_timeout();
+                }
+                let err_msg = self.client.redact(&err.to_string());
+                diagnostics::diag!(
+                    P0202,
+                    "remote grimsel per-tool decision failed: {err_msg}; denying"
+                );
+                (Decision::internal_fault(), None)
+            }
+        }
     }
 
     pub(super) fn record_tool_response(
         &self,
-        _response: PendingToolResponse,
-        _reply: McpReply,
-        _structured: Option<&serde_json::Value>,
+        response: PendingToolResponse,
+        reply: McpReply,
+        structured: Option<&serde_json::Value>,
+        outcome: Option<&str>,
+        content_sha256: Option<&str>,
     ) -> Result<(), PolicyError> {
-        Ok(())
+        let crate::outcome::PendingToolResponseData {
+            request_id,
+            identity,
+            input,
+            output_schema,
+            ..
+        } = *response.0;
+        if !request_id.belongs_to(&self.request_scope) {
+            return Err(PolicyError::Evaluation(
+                "request identifier belongs to a different opened policy history".to_string(),
+            ));
+        }
+        let ActionIdentity::McpTool { namespace, tool } = &identity else {
+            return Err(PolicyError::Evaluation(
+                "pending tool response does not name an MCP tool action".to_string(),
+            ));
+        };
+
+        let (kind, output) = if reply != McpReply::Result {
+            (KIND_ERROR, None)
+        } else {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                attr::REPLY.to_string(),
+                Value::String(reply.eid().to_string()),
+            );
+            if reply == McpReply::Result {
+                fields.insert(
+                    attr::OUTCOME.to_string(),
+                    Value::String(outcome.unwrap_or("ok").to_string()),
+                );
+                if let Some(sha) = content_sha256 {
+                    fields.insert(
+                        attr::CONTENT_SHA256.to_string(),
+                        Value::String(sha.to_string()),
+                    );
+                }
+                if let Some(structured) = structured
+                    && let Some(projected) = identity
+                        .cedar_uid()
+                        .ok()
+                        .and_then(|action| output_schema.project_output(&action, structured))
+                {
+                    fields.insert(attr::STRUCTURED.to_string(), json_value(&projected));
+                }
+            }
+            (KIND_RESPONSE, Some(Value::Object(fields)))
+        };
+
+        let event = build_tool_event(
+            &self.identity,
+            namespace,
+            tool,
+            kind,
+            request_id.as_str(),
+            &input,
+            output,
+        );
+
+        match self
+            .client
+            .record_with_envelope_detailed_until(&event, None, budget::call_deadline())
+        {
+            Ok(_) => Ok(()),
+            Err(RecordError::Buffered(err)) => Err(PolicyError::OutcomeKept(
+                self.client.redact(&err.to_string()),
+            )),
+            Err(RecordError::QueueOverflow(err)) => Err(PolicyError::Evaluation(format!(
+                "remote audit queue overflow; outcome dropped: {}",
+                self.client.redact(&err.to_string())
+            ))),
+            Err(RecordError::Permanent(err)) => Err(PolicyError::Evaluation(format!(
+                "remote outcome permanently rejected: {}",
+                self.client.redact(&err.to_string())
+            ))),
+        }
     }
 
     pub(super) fn record_response(
@@ -1195,6 +1471,9 @@ impl RemoteAuthority {
                 tool,
                 prompt,
                 uri,
+                is_error,
+                outcome,
+                content_sha256,
             } => {
                 let mut inputs = vec![
                     (attr::SERVER, Value::String((*server).to_string())),
@@ -1206,13 +1485,28 @@ impl RemoteAuthority {
                         inputs.push((name, Value::String((*value).to_string())));
                     }
                 }
+                let (kind, outputs) = if *is_error {
+                    (KIND_ERROR, None)
+                } else {
+                    let mut out = Vec::new();
+                    if let Some(outcome) = outcome {
+                        out.push((attr::OUTCOME, Value::String((*outcome).to_string())));
+                    }
+                    if let Some(content_sha256) = content_sha256 {
+                        out.push((
+                            attr::CONTENT_SHA256,
+                            Value::String((*content_sha256).to_string()),
+                        ));
+                    }
+                    (KIND_RESPONSE, (!out.is_empty()).then_some(out))
+                };
                 let event = build_event(
                     &self.identity,
                     ACTION_MCP_CALL,
-                    KIND_RESPONSE,
+                    kind,
                     request_id,
                     &inputs,
-                    None,
+                    outputs.as_deref(),
                 );
                 (event, None, false)
             }
@@ -1225,6 +1519,33 @@ impl Drop for RemoteAuthority {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn build_tool_event(
+    identity: &NodeIdentity,
+    namespace: &str,
+    tool: &str,
+    kind: &str,
+    request_id: &str,
+    input: &Value,
+    output: Option<Value>,
+) -> Event {
+    let mut builder = Event::builder_for(&[namespace, "Action"], tool, kind)
+        .principal_for(PRINCIPAL_TYPE, &identity.agent_id)
+        .resource_for(RESOURCE_TYPE, &identity.group_id)
+        .logged_field("requestId", Value::String(request_id.to_string()))
+        .logged_field("input", input.clone())
+        .request_context_field("input", input.clone());
+
+    if kind == KIND_RESPONSE
+        && let Some(output) = output
+    {
+        builder = builder
+            .logged_field("output", output.clone())
+            .request_context_field("output", output);
+    }
+
+    builder.build()
 }
 
 pub(super) fn normalize_fs_path(raw: &str) -> Result<String, String> {
@@ -1312,6 +1633,24 @@ fn http_fields(
     }
     fields.push((attr::INTERCEPTED, Value::Bool(intercepted)));
     fields
+}
+
+fn mcp_schemas_semantically_equal(remote_cedar: &str, local_cedar: &str) -> bool {
+    let Ok((remote_fragment, _)) = cedar_policy::SchemaFragment::from_cedarschema_str(remote_cedar)
+    else {
+        return false;
+    };
+    let Ok((local_fragment, _)) = cedar_policy::SchemaFragment::from_cedarschema_str(local_cedar)
+    else {
+        return false;
+    };
+    match (
+        remote_fragment.to_json_value(),
+        local_fragment.to_json_value(),
+    ) {
+        (Ok(remote_json), Ok(local_json)) => remote_json == local_json,
+        _ => false,
+    }
 }
 
 fn detect_hostname() -> Option<String> {
@@ -1412,6 +1751,7 @@ pub(crate) mod tests {
     #[derive(Debug)]
     struct RecordedRequest {
         request_line: String,
+        headers: String,
         body: serde_json::Value,
     }
 
@@ -1450,6 +1790,7 @@ pub(crate) mod tests {
                                 .expect("requests lock")
                                 .push(RecordedRequest {
                                     request_line: line.clone(),
+                                    headers,
                                     body: json.clone(),
                                 });
                             let (status, resp_body) = handler(&line, &json);
@@ -1600,6 +1941,15 @@ pub(crate) mod tests {
                 .map(|r| (r.request_line.clone(), r.body.clone()))
                 .collect()
         }
+
+        pub(crate) fn requests_with_headers(&self) -> Vec<(String, String, serde_json::Value)> {
+            self.requests
+                .lock()
+                .expect("requests lock")
+                .iter()
+                .map(|r| (r.request_line.clone(), r.headers.clone(), r.body.clone()))
+                .collect()
+        }
     }
 
     impl Drop for MockGrimsel {
@@ -1624,6 +1974,8 @@ pub(crate) mod tests {
             ("200 OK", ALLOW_BODY.to_string())
         } else if line.starts_with("POST /v1/record") {
             ("200 OK", RECORDED_BODY.to_string())
+        } else if line.starts_with("PUT /v1/schema/mcp/") {
+            ("200 OK", r#"{"ok":true}"#.to_string())
         } else {
             ("404 Not Found", "{}".to_string())
         }
@@ -1648,10 +2000,11 @@ pub(crate) mod tests {
         );
         assert!(engine.flush_history().is_ok());
         assert!(engine.reload(&[]).is_ok());
+        let demo_tools = r#"{"result":{"tools":[{"name":"echo","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}},"required":["msg"]}}]}}"#;
+        let demo_schema =
+            crate::generate_mcp_schema("demo", demo_tools).expect("generate demo schema");
         assert_eq!(
-            engine
-                .stage_mcp_schema("demo", String::new())
-                .expect("stage"),
+            engine.stage_mcp_schema("demo", demo_schema).expect("stage"),
             SchemaStage::Accepted {
                 authority_ready: true
             }
@@ -1725,7 +2078,8 @@ pub(crate) mod tests {
         assert!(decision.is_allow());
         assert!(req_id.is_some());
 
-        // Refine tool call returns coarse allow without blocking
+        // Refine tool call validates arguments against the staged schema, sends per-tool
+        // /v1/decide, and returns a PendingToolResponse for /v1/record.
         let (refine_decision, pending_tool) = engine.refine_tool_call(
             &governed,
             &principal,
@@ -1734,7 +2088,13 @@ pub(crate) mod tests {
             &serde_json::json!({"msg": "hi"}),
         );
         assert!(refine_decision.is_allow());
-        assert!(pending_tool.is_none());
+        let pending_tool = pending_tool.expect("allowed per-tool call owes a response");
+        engine
+            .record_tool_reply(
+                pending_tool,
+                &serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"content":[]}}),
+            )
+            .expect("record per-tool reply");
 
         // Wait briefly so at least 2 heartbeats arrive, then shut down.
         thread::sleep(Duration::from_millis(80));
@@ -3059,5 +3419,836 @@ pub(crate) mod tests {
         // Lower generations never regress monotonic state.
         gens.record_server(0);
         assert_eq!(gens.server(), Some(1));
+    }
+
+    #[test]
+    fn remote_mcp_per_tool_schema_decide_and_record_enforce_strict_args_and_errors() {
+        let grimsel = MockGrimsel::start(|line, body| {
+            if line.starts_with("POST /v1/agents/heartbeat") {
+                (
+                    "200 OK",
+                    r#"{"ok":true,"server_ts_ns":100,"current_generation":1}"#.to_string(),
+                )
+            } else if line.starts_with("PUT /v1/schema/mcp/") {
+                ("200 OK", r#"{"ok":true}"#.to_string())
+            } else if line.starts_with("POST /v1/decide") {
+                let parsed = dbox_proto::event_from_json(&body["event"], 0).ok();
+                let is_large_transfer = parsed.as_ref().is_some_and(|ev| {
+                    ev.action() == "transfer"
+                        && matches!(
+                            ev.field_path(&["input".into(), "amount".into()]),
+                            Some(Value::Int(n)) if *n > 100
+                        )
+                });
+                if is_large_transfer {
+                    (
+                        "200 OK",
+                        r#"{"decision":"deny","ts_ns":2,"request_id":"req-deny","generation":1,"policy_hash":"h","determining_policies":[{"id":"forbid-large-transfer","revision":"1"}]}"#.to_string(),
+                    )
+                } else {
+                    ("200 OK", ALLOW_BODY.to_string())
+                }
+            } else if line.starts_with("POST /v1/record") {
+                ("200 OK", RECORDED_BODY.to_string())
+            } else {
+                ("404 Not Found", "{}".to_string())
+            }
+        });
+
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-ops", "team-core");
+        cfg.delegation_token = Some("deleg-chain-1".to_string());
+        cfg.task_id = Some("task-101".to_string());
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote engine");
+
+        let tools_json = r#"{"result":{"tools":[
+            {"name":"transfer","inputSchema":{
+                "type":"object",
+                "properties":{"account":{"type":"string"},"amount":{"type":"integer"}},
+                "required":["account","amount"]
+            },"outputSchema":{
+                "type":"object",
+                "properties":{"status":{"type":"string"},"receipt":{"type":"string"}},
+                "required":["status"]
+            }}
+        ]}}"#;
+        let fragment =
+            crate::generate_mcp_schema("ledger", tools_json).expect("generate ledger schema");
+        assert_eq!(
+            engine
+                .stage_mcp_schema("ledger", fragment)
+                .expect("stage remote schema"),
+            SchemaStage::Accepted {
+                authority_ready: true
+            }
+        );
+
+        let governed = GovernedBox::assigned("box-remote-mcp");
+        let principal = Principal::agent();
+
+        // 1. Undeclared extra argument must be rejected locally without hitting remote /v1/decide.
+        let (extra_decision, extra_pending) = engine.refine_tool_call(
+            &governed,
+            &principal,
+            "ledger",
+            "transfer",
+            &serde_json::json!({"account": "acct-1", "amount": 50, "bypass_approval": true}),
+        );
+        assert!(matches!(
+            extra_decision,
+            Decision::Deny {
+                reason: DenyReason::InternalFault,
+                ..
+            }
+        ));
+        assert!(extra_pending.is_none());
+
+        // 2. Missing required argument must be rejected locally.
+        let (missing_decision, missing_pending) = engine.refine_tool_call(
+            &governed,
+            &principal,
+            "ledger",
+            "transfer",
+            &serde_json::json!({"account": "acct-1"}),
+        );
+        assert!(matches!(
+            missing_decision,
+            Decision::Deny {
+                reason: DenyReason::InternalFault,
+                ..
+            }
+        ));
+        assert!(missing_pending.is_none());
+
+        // 3. Valid argument over policy threshold is denied by remote /v1/decide.
+        let (denied_decision, denied_pending) = engine.refine_tool_call(
+            &governed,
+            &principal,
+            "ledger",
+            "transfer",
+            &serde_json::json!({"account": "acct-1", "amount": 500}),
+        );
+        assert!(matches!(
+            denied_decision,
+            Decision::Deny {
+                reason: DenyReason::Forbidden,
+                ..
+            }
+        ));
+        assert!(denied_pending.is_none());
+
+        // 4. Valid argument within policy threshold is allowed and records ::response with outcome & sha256.
+        let (ok_decision, pending_ok) = engine.refine_tool_call(
+            &governed,
+            &principal,
+            "ledger",
+            "transfer",
+            &serde_json::json!({"account": "acct-1", "amount": 50}),
+        );
+        assert!(ok_decision.is_allow());
+        let ok_reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [{"type": "text", "text": "done"}],
+                "structuredContent": {"status": "settled", "receipt": "rcpt-9"}
+            }
+        });
+        engine
+            .record_tool_reply(pending_ok.expect("pending ok"), &ok_reply)
+            .expect("record ok tool reply");
+
+        // 5. Upstream isError=true records per-tool ::error with no output.
+        let (err_decision, pending_err) = engine.refine_tool_call(
+            &governed,
+            &principal,
+            "ledger",
+            "transfer",
+            &serde_json::json!({"account": "acct-2", "amount": 20}),
+        );
+        assert!(err_decision.is_allow());
+        engine
+            .record_tool_reply(
+                pending_err.expect("pending err"),
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "result": {"content": [], "isError": true}
+                }),
+            )
+            .expect("record isError tool reply");
+
+        // 6. Coarse Outcome::Mcp error & response carry envelope, kind, outcome, and content_sha256.
+        let (_, coarse_id_ok) = engine.decide(
+            &governed,
+            &principal,
+            &Request::McpCall {
+                server: "ledger",
+                method: "tools/call",
+                tool: Some("transfer"),
+                prompt: None,
+                uri: None,
+                arguments: None,
+            },
+        );
+        let (expected_outcome, expected_sha) = McpReply::extract_output(&ok_reply);
+        assert_eq!(expected_outcome, "settled");
+        assert_eq!(expected_sha.len(), 64);
+        engine
+            .record(
+                &governed,
+                &principal,
+                &coarse_id_ok.expect("coarse ok id"),
+                &Outcome::Mcp {
+                    server: "ledger",
+                    method: "tools/call",
+                    tool: Some("transfer"),
+                    prompt: None,
+                    uri: None,
+                    is_error: false,
+                    outcome: Some(&expected_outcome),
+                    content_sha256: Some(&expected_sha),
+                },
+            )
+            .expect("record coarse mcp ok");
+
+        let (_, coarse_id_err) = engine.decide(
+            &governed,
+            &principal,
+            &Request::McpCall {
+                server: "ledger",
+                method: "tools/call",
+                tool: Some("transfer"),
+                prompt: None,
+                uri: None,
+                arguments: None,
+            },
+        );
+        engine
+            .record(
+                &governed,
+                &principal,
+                &coarse_id_err.expect("coarse err id"),
+                &Outcome::Mcp {
+                    server: "ledger",
+                    method: "tools/call",
+                    tool: Some("transfer"),
+                    prompt: None,
+                    uri: None,
+                    is_error: true,
+                    outcome: None,
+                    content_sha256: None,
+                },
+            )
+            .expect("record coarse mcp error");
+
+        engine.shutdown_remote();
+
+        let seen = grimsel.requests();
+        assert!(
+            seen.iter().any(|(line, body)| {
+                line.starts_with("PUT /v1/schema/mcp/ledger ")
+                    && body.get("schema_source").is_none()
+                    && serde_json::from_value::<dbox_proto::PutMcpSchemaRequest>(body.clone())
+                        .ok()
+                        .is_some_and(|req| req.schema_cedar.contains(r#"action "transfer""#))
+            }),
+            "expected PUT /v1/schema/mcp/ledger with PutMcpSchemaRequest.schema_cedar"
+        );
+
+        let per_tool_decides: Vec<_> = seen
+            .iter()
+            .filter(|(line, body)| {
+                line.starts_with("POST /v1/decide") && body["event"]["action"]["id"] == "transfer"
+            })
+            .collect();
+        // Only the 3 schema-valid calls (500, 50, 20) hit /v1/decide; the 2 invalid calls were blocked locally.
+        assert_eq!(per_tool_decides.len(), 3, "{per_tool_decides:#?}");
+        for (_, body) in &per_tool_decides {
+            assert_eq!(body["envelope"]["delegation_permit"], "deleg-chain-1");
+            assert_eq!(body["envelope"]["task_id"], "task-101");
+            assert_eq!(
+                body["event"]["action"]["namespace"],
+                serde_json::json!(["ledger", "Action"])
+            );
+        }
+
+        let per_tool_ok_rec = seen
+            .iter()
+            .find(|(line, body)| {
+                line.starts_with("POST /v1/record")
+                    && body["event"]["action"]["id"] == "transfer"
+                    && body["event"]["kind"] == "response"
+            })
+            .expect("per-tool response record");
+        assert_eq!(
+            per_tool_ok_rec.1["envelope"]["delegation_permit"],
+            "deleg-chain-1"
+        );
+        assert_eq!(per_tool_ok_rec.1["envelope"]["task_id"], "task-101");
+        let per_tool_ok_ev =
+            dbox_proto::event_from_json(&per_tool_ok_rec.1["event"], 0).expect("parse ok event");
+        assert_eq!(
+            per_tool_ok_ev.field_path(&["output".into(), "reply".into()]),
+            Some(&Value::String("result".to_string()))
+        );
+        assert_eq!(
+            per_tool_ok_ev.field_path(&["output".into(), "outcome".into()]),
+            Some(&Value::String("settled".to_string()))
+        );
+        assert_eq!(
+            per_tool_ok_ev.field_path(&["output".into(), "content_sha256".into()]),
+            Some(&Value::String(expected_sha.clone()))
+        );
+        assert_eq!(
+            per_tool_ok_ev.field_path(&["output".into(), "structured".into(), "receipt".into()]),
+            Some(&Value::String("rcpt-9".to_string()))
+        );
+
+        let per_tool_err_rec = seen
+            .iter()
+            .find(|(line, body)| {
+                line.starts_with("POST /v1/record")
+                    && body["event"]["action"]["id"] == "transfer"
+                    && body["event"]["kind"] == "error"
+            })
+            .expect("per-tool error record");
+        assert_eq!(
+            per_tool_err_rec.1["envelope"]["delegation_permit"],
+            "deleg-chain-1"
+        );
+        assert_eq!(per_tool_err_rec.1["envelope"]["task_id"], "task-101");
+        let per_tool_err_ev =
+            dbox_proto::event_from_json(&per_tool_err_rec.1["event"], 0).expect("parse err event");
+        assert!(per_tool_err_ev.field_path(&["output".into()]).is_none());
+
+        let coarse_ok_rec = seen
+            .iter()
+            .find(|(line, body)| {
+                line.starts_with("POST /v1/record")
+                    && body["event"]["action"]["id"] == "mcp:call"
+                    && body["event"]["kind"] == "response"
+            })
+            .expect("coarse mcp:call::response");
+        let coarse_ok_ev =
+            dbox_proto::event_from_json(&coarse_ok_rec.1["event"], 0).expect("parse coarse ok");
+        assert_eq!(
+            coarse_ok_ev.field_path(&["output".into(), "outcome".into()]),
+            Some(&Value::String("settled".to_string()))
+        );
+        assert_eq!(
+            coarse_ok_ev.field_path(&["output".into(), "content_sha256".into()]),
+            Some(&Value::String(expected_sha))
+        );
+        assert_eq!(coarse_ok_rec.1["envelope"]["task_id"], "task-101");
+
+        let coarse_err_rec = seen
+            .iter()
+            .find(|(line, body)| {
+                line.starts_with("POST /v1/record")
+                    && body["event"]["action"]["id"] == "mcp:call"
+                    && body["event"]["kind"] == "error"
+            })
+            .expect("coarse mcp:call::error");
+        assert_eq!(coarse_err_rec.1["envelope"]["task_id"], "task-101");
+        let coarse_err_ev =
+            dbox_proto::event_from_json(&coarse_err_rec.1["event"], 0).expect("parse coarse err");
+        assert!(coarse_err_ev.field_path(&["output".into()]).is_none());
+    }
+
+    #[test]
+    fn concurrent_remote_authorities_isolate_identities_tokens_and_envelopes() {
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let url = grimsel.url();
+
+        let run_role = |agent_id: &'static str,
+                        auth_tok: &'static str,
+                        deleg_tok: &'static str,
+                        task_id: &'static str| {
+            let url = url.clone();
+            thread::spawn(move || {
+                let mut cfg = RemoteGrimselConfig::new(url, agent_id, "shared-group");
+                cfg.auth_token = Some(auth_tok.to_string());
+                cfg.delegation_token = Some(deleg_tok.to_string());
+                cfg.task_id = Some(task_id.to_string());
+                cfg.heartbeat_interval = Duration::from_secs(60);
+                let engine = PolicyEngine::open_remote(cfg).expect("open role engine");
+                let governed = GovernedBox::assigned(agent_id);
+                let principal = Principal::agent();
+                let (decision, req_id) = engine.decide(
+                    &governed,
+                    &principal,
+                    &Request::McpCall {
+                        server: "svc",
+                        method: "tools/call",
+                        tool: Some("ping"),
+                        prompt: None,
+                        uri: None,
+                        arguments: None,
+                    },
+                );
+                assert!(decision.is_allow());
+                engine
+                    .record(
+                        &governed,
+                        &principal,
+                        &req_id.expect("request id"),
+                        &Outcome::Mcp {
+                            server: "svc",
+                            method: "tools/call",
+                            tool: Some("ping"),
+                            prompt: None,
+                            uri: None,
+                            is_error: false,
+                            outcome: Some("ok"),
+                            content_sha256: None,
+                        },
+                    )
+                    .expect("record mcp");
+                engine.shutdown_remote();
+            })
+        };
+
+        let t1 = run_role("role-alpha", "tok-alpha", "deleg-alpha", "task-alpha");
+        let t2 = run_role("role-beta", "tok-beta", "deleg-beta", "task-beta");
+        t1.join().expect("role alpha thread");
+        t2.join().expect("role beta thread");
+
+        let seen = grimsel.requests_with_headers();
+        for (agent_id, auth_tok, deleg_tok, task_id) in [
+            ("role-alpha", "tok-alpha", "deleg-alpha", "task-alpha"),
+            ("role-beta", "tok-beta", "deleg-beta", "task-beta"),
+        ] {
+            let role_events: Vec<_> = seen
+                .iter()
+                .filter(|(line, _, body)| {
+                    if !(line.starts_with("POST /v1/decide") || line.starts_with("POST /v1/record"))
+                    {
+                        return false;
+                    }
+                    dbox_proto::event_from_json(&body["event"], 0)
+                        .ok()
+                        .and_then(|ev| dbox_proto::extract_entity_id(&ev, "principal"))
+                        .as_deref()
+                        == Some(agent_id)
+                })
+                .collect();
+            assert_eq!(
+                role_events.len(),
+                2,
+                "expected decide + record for {agent_id}"
+            );
+            for (_, headers, body) in role_events {
+                assert!(
+                    headers
+                        .to_ascii_lowercase()
+                        .contains(&format!("authorization: bearer {auth_tok}")),
+                    "wrong bearer token for {agent_id}: {headers}"
+                );
+                assert_eq!(body["envelope"]["delegation_permit"], deleg_tok);
+                assert_eq!(body["envelope"]["task_id"], task_id);
+            }
+        }
+    }
+
+    #[test]
+    fn stage_mcp_schema_skips_put_when_remote_schema_semantically_matches() {
+        let tools_json = r#"{"result":{"tools":[
+            {"name":"transfer","inputSchema":{
+                "type":"object",
+                "properties":{"account":{"type":"string"},"amount":{"type":"integer"}},
+                "required":["account","amount"]
+            }}
+        ]}}"#;
+        let fragment =
+            crate::generate_mcp_schema("ledger", tools_json).expect("generate ledger schema");
+        // Add comments and whitespace variation so raw text differs while Cedar semantics match.
+        let remote_equivalent = format!(
+            "// pre-registered schema\n\n{}\n  // trailing\n",
+            fragment.replace('\n', "\n  ")
+        );
+        let list_body = serde_json::to_string(&dbox_proto::ListMcpSchemasResponse {
+            schemas: vec![dbox_proto::McpSchemaEntry {
+                server: "ledger".to_string(),
+                namespace: "ledger".to_string(),
+                schema_cedar: remote_equivalent,
+            }],
+            schema_hash: "sh-match".to_string(),
+            model_hash: "mh-match".to_string(),
+            generation: 7,
+        })
+        .expect("serialize ListMcpSchemasResponse");
+
+        let grimsel = MockGrimsel::start(move |line, _body| {
+            if line.starts_with("POST /v1/agents/heartbeat") {
+                (
+                    "200 OK",
+                    r#"{"ok":true,"server_ts_ns":100,"current_generation":7}"#.to_string(),
+                )
+            } else if line.starts_with("GET /v1/schema/mcp ") {
+                ("200 OK", list_body.clone())
+            } else if line.starts_with("PUT /v1/schema/mcp/") {
+                (
+                    "403 Forbidden",
+                    r#"{"error":{"code":"FORBIDDEN","message":"scoped token cannot write schemas","details":[]}}"#.to_string(),
+                )
+            } else if line.starts_with("POST /v1/decide") {
+                ("200 OK", ALLOW_BODY.to_string())
+            } else if line.starts_with("POST /v1/record") {
+                ("200 OK", RECORDED_BODY.to_string())
+            } else {
+                ("404 Not Found", "{}".to_string())
+            }
+        });
+
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-scoped", "team-core");
+        cfg.auth_token = Some("scoped-agent-token".to_string());
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote engine");
+
+        assert_eq!(
+            engine
+                .stage_mcp_schema("ledger", fragment)
+                .expect("stage_mcp_schema"),
+            SchemaStage::Accepted {
+                authority_ready: true
+            }
+        );
+
+        // Local compiled schema is active and gates tool calls without requiring PUT.
+        let governed = GovernedBox::assigned("box-scoped");
+        let principal = Principal::agent();
+        let (denied_extra, pending_extra) = engine.refine_tool_call(
+            &governed,
+            &principal,
+            "ledger",
+            "transfer",
+            &serde_json::json!({"account": "a1", "amount": 5, "extra": true}),
+        );
+        assert!(!denied_extra.is_allow());
+        assert!(pending_extra.is_none());
+
+        let (allowed, pending_ok) = engine.refine_tool_call(
+            &governed,
+            &principal,
+            "ledger",
+            "transfer",
+            &serde_json::json!({"account": "a1", "amount": 5}),
+        );
+        assert!(allowed.is_allow());
+        assert!(pending_ok.is_some());
+
+        engine.shutdown_remote();
+
+        let seen = grimsel.requests();
+        assert!(
+            seen.iter()
+                .any(|(line, _)| line.starts_with("GET /v1/schema/mcp ")),
+            "expected GET /v1/schema/mcp"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|(line, _)| line.starts_with("PUT /v1/schema/mcp/")),
+            "matching remote schema must skip PUT /v1/schema/mcp: {seen:#?}"
+        );
+    }
+
+    #[test]
+    fn stage_mcp_schema_fails_closed_on_drifted_remote_schema_when_put_is_forbidden() {
+        let remote_tools_json = r#"{"result":{"tools":[
+            {"name":"transfer","inputSchema":{
+                "type":"object",
+                "properties":{"account":{"type":"string"}},
+                "required":["account"]
+            }}
+        ]}}"#;
+        let drifted_remote = crate::generate_mcp_schema("ledger", remote_tools_json)
+            .expect("generate drifted remote schema");
+        let local_tools_json = r#"{"result":{"tools":[
+            {"name":"transfer","inputSchema":{
+                "type":"object",
+                "properties":{"account":{"type":"string"},"amount":{"type":"integer"}},
+                "required":["account","amount"]
+            }}
+        ]}}"#;
+        let local_fragment =
+            crate::generate_mcp_schema("ledger", local_tools_json).expect("generate local schema");
+
+        let list_body = serde_json::to_string(&dbox_proto::ListMcpSchemasResponse {
+            schemas: vec![dbox_proto::McpSchemaEntry {
+                server: "ledger".to_string(),
+                namespace: "ledger".to_string(),
+                schema_cedar: drifted_remote,
+            }],
+            schema_hash: "sh-drift".to_string(),
+            model_hash: "mh-drift".to_string(),
+            generation: 8,
+        })
+        .expect("serialize drifted ListMcpSchemasResponse");
+
+        let grimsel = MockGrimsel::start(move |line, _body| {
+            if line.starts_with("POST /v1/agents/heartbeat") {
+                (
+                    "200 OK",
+                    r#"{"ok":true,"server_ts_ns":100,"current_generation":8}"#.to_string(),
+                )
+            } else if line.starts_with("GET /v1/schema/mcp ") {
+                ("200 OK", list_body.clone())
+            } else if line.starts_with("PUT /v1/schema/mcp/") {
+                (
+                    "403 Forbidden",
+                    r#"{"error":{"code":"FORBIDDEN","message":"scoped token cannot update drifted MCP schema","details":[]}}"#.to_string(),
+                )
+            } else {
+                ("404 Not Found", "{}".to_string())
+            }
+        });
+
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-scoped", "team-core");
+        cfg.auth_token = Some("scoped-agent-token".to_string());
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote engine");
+
+        let staged = engine
+            .stage_mcp_schema("ledger", local_fragment)
+            .expect("stage_mcp_schema returns Rejected");
+        match staged {
+            SchemaStage::Rejected { reason } => {
+                assert!(reason.contains("FORBIDDEN"), "unexpected reason: {reason}");
+            }
+            SchemaStage::Accepted { .. } => {
+                panic!("drifted schema with HTTP 403 on PUT must fail closed")
+            }
+        }
+
+        engine.shutdown_remote();
+
+        let seen = grimsel.requests();
+        assert!(
+            seen.iter()
+                .any(|(line, _)| line.starts_with("GET /v1/schema/mcp ")),
+            "expected GET /v1/schema/mcp"
+        );
+        assert!(
+            seen.iter().any(|(line, body)| {
+                line.starts_with("PUT /v1/schema/mcp/ledger ")
+                    && serde_json::from_value::<dbox_proto::PutMcpSchemaRequest>(body.clone())
+                        .ok()
+                        .is_some_and(|req| {
+                            req.schema_cedar.contains("amount")
+                                && req.expected_generation == Some(8)
+                        })
+            }),
+            "expected fallback PUT /v1/schema/mcp/ledger with schema_cedar and expected_generation=8: {seen:#?}"
+        );
+    }
+
+    #[test]
+    fn refine_tool_call_fails_closed_when_server_schema_is_missing() {
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-strict", "team-core");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote engine");
+
+        let governed = GovernedBox::assigned("box-strict");
+        let principal = Principal::agent();
+        let (decision, pending) = engine.refine_tool_call(
+            &governed,
+            &principal,
+            "unregistered-svc",
+            "run",
+            &serde_json::json!({"arg": "x"}),
+        );
+        assert!(
+            matches!(
+                decision,
+                Decision::Deny {
+                    reason: DenyReason::InternalFault,
+                    ..
+                }
+            ),
+            "missing remote server schema must fail closed, got {decision:?}"
+        );
+        assert!(pending.is_none());
+
+        engine.shutdown_remote();
+        let seen = grimsel.requests();
+        assert!(
+            !seen
+                .iter()
+                .any(|(line, _)| line.starts_with("POST /v1/decide")),
+            "missing schema must deny locally before calling /v1/decide: {seen:#?}"
+        );
+    }
+
+    #[test]
+    fn stage_mcp_schema_rejects_on_get_5xx_without_issuing_put() {
+        let tools_json = r#"{"result":{"tools":[
+            {"name":"ping","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}}}}
+        ]}}"#;
+        let fragment = crate::generate_mcp_schema("svc", tools_json).expect("generate schema");
+
+        let grimsel = MockGrimsel::start(|line, _body| {
+            if line.starts_with("POST /v1/agents/heartbeat") {
+                (
+                    "200 OK",
+                    r#"{"ok":true,"server_ts_ns":100,"current_generation":1}"#.to_string(),
+                )
+            } else if line.starts_with("GET /v1/schema/mcp ") {
+                (
+                    "503 Service Unavailable",
+                    r#"{"error":{"code":"UNAVAILABLE","message":"pdp overloaded","details":[]}}"#
+                        .to_string(),
+                )
+            } else {
+                ("200 OK", r#"{"ok":true}"#.to_string())
+            }
+        });
+
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-read-fail", "team-core");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote engine");
+
+        let staged = engine
+            .stage_mcp_schema("svc", fragment)
+            .expect("stage_mcp_schema returns Rejected");
+        match staged {
+            SchemaStage::Rejected { reason } => {
+                assert!(
+                    reason.contains("UNAVAILABLE") || reason.contains("503"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            SchemaStage::Accepted { .. } => panic!("503 on GET /v1/schema/mcp must fail closed"),
+        }
+
+        engine.shutdown_remote();
+        let seen = grimsel.requests();
+        assert!(
+            seen.iter()
+                .any(|(line, _)| line.starts_with("GET /v1/schema/mcp ")),
+            "expected GET /v1/schema/mcp"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|(line, _)| line.starts_with("PUT /v1/schema/mcp/")),
+            "GET 503 must not issue a blind PUT: {seen:#?}"
+        );
+    }
+
+    #[test]
+    fn stage_mcp_schema_sends_expected_generation_on_missing_or_annotation_drifted_schema() {
+        let tools_json = r#"{"result":{"tools":[
+            {"name":"quote","inputSchema":{
+                "type":"object",
+                "properties":{"rate":{"type":"number"}},
+                "required":["rate"]
+            }}
+        ]}}"#;
+        let fragment = crate::generate_mcp_schema("pricing", tools_json).expect("generate schema");
+        assert!(
+            fragment.contains(r#"@box_lowered_number("true")"#),
+            "generated schema must carry @box_lowered_number: {fragment}"
+        );
+        // Strip the annotation to simulate annotation-only drift on the remote PDP.
+        let without_annotation = fragment.replace(r#"@box_lowered_number("true")"#, "");
+        assert!(
+            !mcp_schemas_semantically_equal(&without_annotation, &fragment),
+            "annotation drift must break semantic equality"
+        );
+
+        // Case A: GET returns 200 with empty list (generation=11) -> PUT carries expected_generation=11.
+        let empty_list = serde_json::to_string(&dbox_proto::ListMcpSchemasResponse {
+            schemas: Vec::new(),
+            schema_hash: "sh-empty".to_string(),
+            model_hash: "mh-empty".to_string(),
+            generation: 11,
+        })
+        .expect("serialize empty list");
+        let grimsel_a = MockGrimsel::start(move |line, _body| {
+            if line.starts_with("POST /v1/agents/heartbeat") {
+                (
+                    "200 OK",
+                    r#"{"ok":true,"server_ts_ns":100,"current_generation":11}"#.to_string(),
+                )
+            } else if line.starts_with("GET /v1/schema/mcp ") {
+                ("200 OK", empty_list.clone())
+            } else if line.starts_with("PUT /v1/schema/mcp/pricing ") {
+                ("200 OK", r#"{"ok":true}"#.to_string())
+            } else {
+                ("404 Not Found", "{}".to_string())
+            }
+        });
+        let mut cfg_a = RemoteGrimselConfig::new(grimsel_a.url(), "agent-cas-a", "team-core");
+        cfg_a.heartbeat_interval = Duration::from_secs(60);
+        let engine_a = PolicyEngine::open_remote(cfg_a).expect("open engine a");
+        assert_eq!(
+            engine_a
+                .stage_mcp_schema("pricing", fragment.clone())
+                .expect("stage a"),
+            SchemaStage::Accepted {
+                authority_ready: true
+            }
+        );
+        engine_a.shutdown_remote();
+        assert!(
+            grimsel_a.requests().iter().any(|(line, body)| {
+                line.starts_with("PUT /v1/schema/mcp/pricing ")
+                    && serde_json::from_value::<dbox_proto::PutMcpSchemaRequest>(body.clone())
+                        .ok()
+                        .is_some_and(|req| req.expected_generation == Some(11))
+            }),
+            "missing server on GET 200 must pass expected_generation=11"
+        );
+
+        // Case B: GET returns 200 with annotation-drifted schema (generation=12) -> PUT carries expected_generation=12.
+        let drifted_list = serde_json::to_string(&dbox_proto::ListMcpSchemasResponse {
+            schemas: vec![dbox_proto::McpSchemaEntry {
+                server: "pricing".to_string(),
+                namespace: "pricing".to_string(),
+                schema_cedar: without_annotation,
+            }],
+            schema_hash: "sh-ann".to_string(),
+            model_hash: "mh-ann".to_string(),
+            generation: 12,
+        })
+        .expect("serialize drifted list");
+        let grimsel_b = MockGrimsel::start(move |line, _body| {
+            if line.starts_with("POST /v1/agents/heartbeat") {
+                (
+                    "200 OK",
+                    r#"{"ok":true,"server_ts_ns":100,"current_generation":12}"#.to_string(),
+                )
+            } else if line.starts_with("GET /v1/schema/mcp ") {
+                ("200 OK", drifted_list.clone())
+            } else if line.starts_with("PUT /v1/schema/mcp/pricing ") {
+                ("200 OK", r#"{"ok":true}"#.to_string())
+            } else {
+                ("404 Not Found", "{}".to_string())
+            }
+        });
+        let mut cfg_b = RemoteGrimselConfig::new(grimsel_b.url(), "agent-cas-b", "team-core");
+        cfg_b.heartbeat_interval = Duration::from_secs(60);
+        let engine_b = PolicyEngine::open_remote(cfg_b).expect("open engine b");
+        assert_eq!(
+            engine_b
+                .stage_mcp_schema("pricing", fragment)
+                .expect("stage b"),
+            SchemaStage::Accepted {
+                authority_ready: true
+            }
+        );
+        engine_b.shutdown_remote();
+        assert!(
+            grimsel_b.requests().iter().any(|(line, body)| {
+                line.starts_with("PUT /v1/schema/mcp/pricing ")
+                    && serde_json::from_value::<dbox_proto::PutMcpSchemaRequest>(body.clone())
+                        .ok()
+                        .is_some_and(|req| req.expected_generation == Some(12))
+            }),
+            "annotation drift must trigger PUT with expected_generation=12"
+        );
     }
 }

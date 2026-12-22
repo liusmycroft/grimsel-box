@@ -106,6 +106,9 @@ fn reset(authority: &PolicyEngine, user_name: &str) -> bool {
                 tool: Some("reset_password"),
                 prompt: None,
                 uri: None,
+                is_error: false,
+                outcome: None,
+                content_sha256: None,
             },
         )
         .expect("the coarse response records");

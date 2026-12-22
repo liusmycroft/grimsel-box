@@ -5038,4 +5038,70 @@ mod tests {
             assert!(refusal.contains("[egress.local]"), "{refusal}");
         }
     }
+
+    #[test]
+    fn multiple_virtual_domain_mcp_servers_may_share_one_pathless_backend() {
+        let mut remote_mcp = BTreeMap::new();
+        remote_mcp.insert(
+            "alpha".to_string(),
+            EgressEntry {
+                destinations: vec!["alpha.mcp.internal:18100".to_string()],
+                protocol: Protocol::Mcp,
+                secret: None,
+                backends: vec![EgressBackend {
+                    url: "http://host.docker.internal:18100".to_string(),
+                    auth: None,
+                }],
+            },
+        );
+        remote_mcp.insert(
+            "beta".to_string(),
+            EgressEntry {
+                destinations: vec!["beta.mcp.internal:18100".to_string()],
+                protocol: Protocol::Mcp,
+                secret: None,
+                backends: vec![EgressBackend {
+                    url: "http://host.docker.internal:18100".to_string(),
+                    auth: None,
+                }],
+            },
+        );
+
+        validate_egress_and_remote(&BTreeMap::new(), &remote_mcp, &DeclaredSources::default())
+            .expect("distinct virtual MCP domains sharing one pathless backend must validate");
+
+        for (name, expected_dest) in [
+            ("alpha", "alpha.mcp.internal:18100"),
+            ("beta", "beta.mcp.internal:18100"),
+        ] {
+            let dials = remote_mcp[name].backend_dials().expect("backend dials");
+            assert_eq!(dials.len(), 1);
+            assert_eq!(dials[0].0.as_written(), expected_dest);
+            assert_eq!(dials[0].1.host, "host.docker.internal");
+            assert_eq!(dials[0].1.port, 18100);
+            assert!(
+                dials[0].1.path_prefix.is_empty(),
+                "pathless backend must keep an empty prefix so paths are never duplicated"
+            );
+        }
+
+        // Duplicate virtual host across two MCP servers remains refused.
+        let mut colliding = remote_mcp;
+        colliding.insert(
+            "gamma".to_string(),
+            EgressEntry {
+                destinations: vec!["alpha.mcp.internal:18101".to_string()],
+                protocol: Protocol::Mcp,
+                secret: None,
+                backends: vec![EgressBackend {
+                    url: "http://host.docker.internal:18100".to_string(),
+                    auth: None,
+                }],
+            },
+        );
+        let err =
+            validate_egress_and_remote(&BTreeMap::new(), &colliding, &DeclaredSources::default())
+                .expect_err("colliding virtual MCP host must remain refused");
+        assert!(err.to_string().contains("alpha.mcp.internal"), "{err}");
+    }
 }

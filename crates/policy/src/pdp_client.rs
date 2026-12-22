@@ -3,7 +3,8 @@
 //! [`PdpClient`] handles authorization decisions (`POST /v1/decide`), post-execution audit event
 //! recording (`POST /v1/record`), bounded background flushing of indeterminate outcomes,
 //! fail-closed pending-record buffering and replay, optional per-client and per-call
-//! [`RequestEnvelope`] propagation, agent heartbeats (`POST /v1/agents/heartbeat`), and health
+//! [`RequestEnvelope`] propagation, agent heartbeats (`POST /v1/agents/heartbeat`), MCP schema
+//! discovery/registration (`GET /v1/schema/mcp`, `PUT /v1/schema/mcp/{server}`), and health
 //! checks (`GET /v1/health`).
 
 use std::collections::VecDeque;
@@ -18,7 +19,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use dbox_proto::{
     ApiError, DecideRequest, DecideResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse,
-    RecordRequest, RecordResponse, RequestEnvelope, event_to_json,
+    ListMcpSchemasResponse, PutMcpSchemaRequest, RecordRequest, RecordResponse, RequestEnvelope,
+    event_to_json,
 };
 use dogwood_language::Event;
 use serde::Serialize;
@@ -348,7 +350,9 @@ impl PdpClientInner {
                 };
                 entry.clone()
             };
-            let extra_deleg = envelope.as_ref().and_then(|e| e.delegation_permit.as_deref());
+            let extra_deleg = envelope
+                .as_ref()
+                .and_then(|e| e.delegation_permit.as_deref());
             match send_record_once_or_connect_retry(
                 &self.agent,
                 &self.base_url,
@@ -731,7 +735,9 @@ impl PdpClient {
         deadline: Option<Instant>,
     ) -> Result<RecordResponse, RecordError> {
         let envelope = self.merge_envelope(envelope);
-        let extra_deleg = envelope.as_ref().and_then(|e| e.delegation_permit.as_deref());
+        let extra_deleg = envelope
+            .as_ref()
+            .and_then(|e| e.delegation_permit.as_deref());
         match send_record_once_or_connect_retry(
             &self.inner.agent,
             &self.inner.base_url,
@@ -798,6 +804,43 @@ impl PdpClient {
             &url,
             self.inner.auth_header.as_deref(),
             req,
+        )
+        .map_err(|err| self.inner.redact_error(err, None))
+    }
+
+    /// Lists registered MCP Cedar schema fragments from the PDP via `GET /v1/schema/mcp`.
+    pub fn list_mcp_schemas(&self) -> Result<ListMcpSchemasResponse, ClientError> {
+        let url = self.url("/v1/schema/mcp");
+        get_json(&self.inner.agent, &url, self.inner.auth_header.as_deref())
+            .map_err(|err| self.inner.redact_error(err, None))
+    }
+
+    /// Registers a generated per-tool Cedar schema fragment for `server` via
+    /// `PUT /v1/schema/mcp/{server}`.
+    pub fn put_mcp_schema(&self, server: &str, schema_source: &str) -> Result<(), ClientError> {
+        self.put_mcp_schema_if_generation(server, schema_source, None)
+    }
+
+    /// Registers a generated per-tool Cedar schema fragment for `server` via
+    /// `PUT /v1/schema/mcp/{server}`, optionally guarded by CAS `expected_generation`.
+    pub fn put_mcp_schema_if_generation(
+        &self,
+        server: &str,
+        schema_source: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<(), ClientError> {
+        let server = validate_schema_server_segment(server)?;
+        let url = self.url(&format!("/v1/schema/mcp/{server}"));
+        let body = PutMcpSchemaRequest {
+            schema_cedar: schema_source.to_string(),
+            namespace: None,
+            expected_generation,
+        };
+        put_json_unit(
+            &self.inner.agent,
+            &url,
+            self.inner.auth_header.as_deref(),
+            &body,
         )
         .map_err(|err| self.inner.redact_error(err, None))
     }
@@ -980,6 +1023,72 @@ fn post_json_until<B: Serialize, T: DeserializeOwned>(
     decode_response(resp)
 }
 
+fn validate_schema_server_segment(server: &str) -> Result<&str, ClientError> {
+    let trimmed = server.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed != server
+        || server.chars().any(|ch| {
+            ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '\\' | '?' | '#' | '%')
+        })
+    {
+        return Err(ClientError::InvalidConfig(format!(
+            "invalid MCP server path segment {server:?}"
+        )));
+    }
+    Ok(server)
+}
+
+fn put_json_unit<B: Serialize>(
+    agent: &ureq::Agent,
+    url: &str,
+    auth_header: Option<&str>,
+    body: &B,
+) -> Result<(), ClientError> {
+    let resp = apply_auth(agent.put(url), auth_header)
+        .send_json(body)
+        .map_err(map_ureq_error)?;
+    decode_unit_response(resp)
+}
+
+fn decode_unit_response(mut resp: ureq::http::Response<ureq::Body>) -> Result<(), ClientError> {
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(decode_error_response(status, resp.body_mut()));
+    }
+    Ok(())
+}
+
+fn decode_error_response(status: u16, body: &mut ureq::Body) -> ClientError {
+    let mut limited = Vec::new();
+    let mut reader = body.as_reader().take((MAX_ERROR_BODY_BYTES as u64) + 1);
+    let _ = reader.read_to_end(&mut limited);
+    let truncated = limited.len() > MAX_ERROR_BODY_BYTES;
+    if truncated {
+        limited.truncate(MAX_ERROR_BODY_BYTES);
+    }
+    if !truncated && let Ok(api_err) = serde_json::from_slice::<ApiError>(&limited) {
+        return ClientError::ServerError {
+            status,
+            code: api_err.error.code,
+            message: api_err.error.message,
+            details: api_err.error.details,
+        };
+    }
+    let body_text = truncate_error_message(&limited, truncated);
+    ClientError::ServerError {
+        status,
+        code: format!("HTTP_{status}"),
+        message: if body_text.is_empty() {
+            format!("pdp returned HTTP {status}")
+        } else {
+            body_text
+        },
+        details: Vec::new(),
+    }
+}
+
 fn decode_response<T: DeserializeOwned>(
     resp: ureq::http::Response<ureq::Body>,
 ) -> Result<T, ClientError> {
@@ -992,35 +1101,7 @@ fn decode_response_with_limit<T: DeserializeOwned>(
 ) -> Result<T, ClientError> {
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        let mut limited = Vec::new();
-        let mut reader = resp
-            .body_mut()
-            .as_reader()
-            .take((MAX_ERROR_BODY_BYTES as u64) + 1);
-        let _ = reader.read_to_end(&mut limited);
-        let truncated = limited.len() > MAX_ERROR_BODY_BYTES;
-        if truncated {
-            limited.truncate(MAX_ERROR_BODY_BYTES);
-        }
-        if !truncated && let Ok(api_err) = serde_json::from_slice::<ApiError>(&limited) {
-            return Err(ClientError::ServerError {
-                status,
-                code: api_err.error.code,
-                message: api_err.error.message,
-                details: api_err.error.details,
-            });
-        }
-        let body_text = truncate_error_message(&limited, truncated);
-        return Err(ClientError::ServerError {
-            status,
-            code: format!("HTTP_{status}"),
-            message: if body_text.is_empty() {
-                format!("pdp returned HTTP {status}")
-            } else {
-                body_text
-            },
-            details: Vec::new(),
-        });
+        return Err(decode_error_response(status, resp.body_mut()));
     }
     let bytes = resp
         .body_mut()
@@ -1480,5 +1561,216 @@ pub(crate) mod tests {
         assert!(!hb_text.contains(SYNTH_DELEG), "leaked deleg: {hb_text}");
 
         server.join().expect("server");
+    }
+
+    #[test]
+    fn record_and_indeterminate_propagate_default_envelope_and_per_call_overrides() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock pdp");
+        let addr = listener.local_addr().expect("mock addr");
+        let server = thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let (headers, body) = read_http_request(&mut stream);
+                assert!(
+                    headers
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .starts_with("POST /v1/record "),
+                    "expected POST /v1/record, got: {headers}"
+                );
+                write_http_response(&mut stream, "200 OK", RECORDED_BODY);
+                bodies.push(serde_json::from_str::<serde_json::Value>(&body).expect("json"));
+            }
+            bodies
+        });
+
+        let client =
+            PdpClient::new(PdpClientConfig::new(format!("http://{addr}"))).expect("client");
+        client.set_delegation_token(Some("default-deleg".to_string()));
+        client.set_task_id(Some("default-task".to_string()));
+
+        client
+            .record_sync(&sample_event(KIND_RESPONSE))
+            .expect("record_sync");
+        client
+            .record_with_envelope_sync(
+                &sample_event(KIND_RESPONSE),
+                Some(RequestEnvelope {
+                    task_id: Some("override-task".to_string()),
+                    ..Default::default()
+                }),
+            )
+            .expect("record_with_envelope_sync");
+        client.enqueue_indeterminate(sample_event(KIND_RESPONSE));
+        client.flush_indeterminate(Duration::from_secs(2));
+
+        let bodies = server.join().expect("server");
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies[0]["envelope"]["delegation_permit"], "default-deleg");
+        assert_eq!(bodies[0]["envelope"]["task_id"], "default-task");
+        assert_eq!(bodies[1]["envelope"]["delegation_permit"], "default-deleg");
+        assert_eq!(bodies[1]["envelope"]["task_id"], "override-task");
+        assert_eq!(bodies[2]["envelope"]["delegation_permit"], "default-deleg");
+        assert_eq!(bodies[2]["envelope"]["task_id"], "default-task");
+    }
+
+    #[test]
+    fn put_mcp_schema_sends_put_with_auth_and_rejects_invalid_server_names() {
+        const SYNTH_AUTH: &str = "SYNTH_SCHEMA_AUTH_778899";
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock pdp");
+        let addr = listener.local_addr().expect("mock addr");
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().expect("accept 1");
+            let (h1, b1) = read_http_request(&mut s1);
+            write_http_response(&mut s1, "200 OK", r#"{"ok":true}"#);
+
+            let (mut s2, _) = listener.accept().expect("accept 2");
+            let (h2, _b2) = read_http_request(&mut s2);
+            write_http_response(
+                &mut s2,
+                "400 Bad Request",
+                &format!(
+                    r#"{{"error":{{"code":"BAD_SCHEMA","message":"bad schema with {SYNTH_AUTH}","details":[]}}}}"#
+                ),
+            );
+            (h1, b1, h2)
+        });
+
+        let mut cfg = PdpClientConfig::new(format!("http://{addr}"));
+        cfg.auth_token = Some(SYNTH_AUTH.to_string());
+        let client = PdpClient::new(cfg).expect("client");
+
+        for bad_server in ["", " ", "..", "a/b", "a?b", "a#b"] {
+            assert!(
+                matches!(
+                    client.put_mcp_schema(bad_server, "namespace x {}"),
+                    Err(ClientError::InvalidConfig(_))
+                ),
+                "bad server name must be rejected: {bad_server:?}"
+            );
+        }
+
+        let schema_src = "namespace demo { action \"ping\" appliesTo { principal: [Box::Agent], resource: [Box::Resource] }; }";
+        client
+            .put_mcp_schema("demo-svc", schema_src)
+            .expect("put_mcp_schema succeeds");
+
+        let err = client
+            .put_mcp_schema("demo-svc", "invalid")
+            .expect_err("400 returns ServerError");
+        let err_text = format!("{err} | {err:?}");
+        assert!(
+            !err_text.contains(SYNTH_AUTH),
+            "put_mcp_schema error leaked auth token: {err_text}"
+        );
+        assert!(err_text.contains("BAD_SCHEMA"), "{err_text}");
+
+        let (h1, b1, h2) = server.join().expect("server");
+        assert!(
+            h1.lines()
+                .next()
+                .unwrap_or_default()
+                .starts_with("PUT /v1/schema/mcp/demo-svc "),
+            "{h1}"
+        );
+        assert!(
+            h1.to_ascii_lowercase().contains(&format!(
+                "authorization: bearer {}",
+                SYNTH_AUTH.to_ascii_lowercase()
+            )),
+            "{h1}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&b1).expect("json body");
+        assert_eq!(parsed["schema_cedar"], schema_src);
+        assert!(parsed.get("schema_source").is_none(), "{parsed}");
+        let decoded: PutMcpSchemaRequest =
+            serde_json::from_str(&b1).expect("PutMcpSchemaRequest wire DTO");
+        assert_eq!(decoded.schema_cedar, schema_src);
+        assert_eq!(decoded.namespace, None);
+        assert_eq!(decoded.expected_generation, None);
+        assert!(
+            h2.lines()
+                .next()
+                .unwrap_or_default()
+                .starts_with("PUT /v1/schema/mcp/demo-svc "),
+            "{h2}"
+        );
+    }
+
+    #[test]
+    fn list_mcp_schemas_fetches_entries_and_redacts_errors() {
+        const SYNTH_AUTH: &str = "SYNTH_LIST_SCHEMA_AUTH_445566";
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock pdp");
+        let addr = listener.local_addr().expect("mock addr");
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().expect("accept 1");
+            let (h1, _b1) = read_http_request(&mut s1);
+            write_http_response(
+                &mut s1,
+                "200 OK",
+                r#"{"schemas":[{"server":"demo-svc","namespace":"demo_svc","schema_cedar":"namespace demo_svc {}"}],"schema_hash":"sh-1","model_hash":"mh-1","generation":4}"#,
+            );
+
+            let (mut s2, _) = listener.accept().expect("accept 2");
+            let (h2, _b2) = read_http_request(&mut s2);
+            write_http_response(
+                &mut s2,
+                "403 Forbidden",
+                &format!(
+                    r#"{{"error":{{"code":"FORBIDDEN","message":"denied for {SYNTH_AUTH}","details":[]}}}}"#
+                ),
+            );
+            (h1, h2)
+        });
+
+        let mut cfg = PdpClientConfig::new(format!("http://{addr}"));
+        cfg.auth_token = Some(SYNTH_AUTH.to_string());
+        let client = PdpClient::new(cfg).expect("client");
+
+        let list = client.list_mcp_schemas().expect("list_mcp_schemas");
+        assert_eq!(list.generation, 4);
+        assert_eq!(list.schema_hash, "sh-1");
+        assert_eq!(list.model_hash, "mh-1");
+        assert_eq!(list.schemas.len(), 1);
+        assert_eq!(list.schemas[0].server, "demo-svc");
+        assert_eq!(list.schemas[0].namespace, "demo_svc");
+        assert_eq!(list.schemas[0].schema_cedar, "namespace demo_svc {}");
+
+        let err = client
+            .list_mcp_schemas()
+            .expect_err("403 returns ServerError");
+        let err_text = format!("{err} | {err:?}");
+        assert!(
+            !err_text.contains(SYNTH_AUTH),
+            "list_mcp_schemas error leaked auth token: {err_text}"
+        );
+        assert!(err_text.contains("FORBIDDEN"), "{err_text}");
+
+        let (h1, h2) = server.join().expect("server");
+        assert!(
+            h1.lines()
+                .next()
+                .unwrap_or_default()
+                .starts_with("GET /v1/schema/mcp "),
+            "{h1}"
+        );
+        assert!(
+            h1.to_ascii_lowercase().contains(&format!(
+                "authorization: bearer {}",
+                SYNTH_AUTH.to_ascii_lowercase()
+            )),
+            "{h1}"
+        );
+        assert!(
+            h2.lines()
+                .next()
+                .unwrap_or_default()
+                .starts_with("GET /v1/schema/mcp "),
+            "{h2}"
+        );
     }
 }

@@ -1500,6 +1500,22 @@ fn record_response_leg(
     end: CallEnd<'_>,
 ) -> io::Result<()> {
     let policy = &exchange.connection.policy;
+    let (is_error, output_meta) = match end {
+        CallEnd::Reply(frame) => {
+            let mcp_reply = McpReply::of_reply(frame);
+            if mcp_reply == McpReply::Result {
+                (false, Some(McpReply::extract_output(frame)))
+            } else if mcp_reply.is_error() || policy.is_remote() {
+                (true, None)
+            } else {
+                (false, None)
+            }
+        }
+        CallEnd::Ended(reply) => (
+            reply.is_error() || (policy.is_remote() && reply != McpReply::Result),
+            None,
+        ),
+    };
     let coarse = policy.record(
         &exchange.connection.governed,
         &Principal::agent(),
@@ -1510,6 +1526,9 @@ fn record_response_leg(
             tool: call.tool.as_deref(),
             prompt: call.prompt.as_deref(),
             uri: call.uri.as_deref(),
+            is_error,
+            outcome: output_meta.as_ref().map(|(o, _)| o.as_str()),
+            content_sha256: output_meta.as_ref().map(|(_, h)| h.as_str()),
         },
     );
     // A kept coarse event appends later, and the tool's leg queues behind it.

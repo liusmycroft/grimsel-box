@@ -652,7 +652,7 @@ impl RunContract {
                         .as_ref()
                         .map_or(Enforcement::Enforce, |key| key.enforcement),
                     egress::holds_secret_type(&egress, &remote_mcp),
-                    self.file.grimsel.is_some(),
+                    self.file.grimsel.as_ref(),
                 ),
                 experimental_features: self.file.experimental_features.in_record(
                     holds_secret_source_keys(&self.file.secret_source, &egress, &remote_mcp),
@@ -904,6 +904,9 @@ const GRIMSEL_RECORD_VERSION: u32 = 45;
 /// The record version of a record selecting `native-filesystem-mode = "read-write"`, so an older
 /// build refuses the box rather than resuming it under the full-mode startup contract.
 pub(crate) const NATIVE_FS_MODE_RECORD_VERSION: u32 = 46;
+/// The record version of a record declaring `[grimsel] task_id_env`, so an older build refuses
+/// the box rather than ignoring the configured task-ID environment variable name.
+pub(crate) const GRIMSEL_TASK_ID_ENV_RECORD_VERSION: u32 = 47;
 
 /// Which native filesystem mechanisms one box selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1061,14 +1064,17 @@ fn record_version<'a>(
     secret_source_keys: bool,
     enforcement: Enforcement,
     secret_type: bool,
-    has_grimsel: bool,
+    grimsel: Option<&grimsel::GrimselConfig>,
 ) -> u32 {
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
-    if features.native_filesystem_policy
+    let has_grimsel_task_id_env = grimsel.is_some_and(|cfg| cfg.task_id_env.is_some());
+    if has_grimsel_task_id_env {
+        GRIMSEL_TASK_ID_ENV_RECORD_VERSION
+    } else if features.native_filesystem_policy
         && features.native_filesystem_mode == Some(NativeFilesystemMode::ReadWrite)
     {
         NATIVE_FS_MODE_RECORD_VERSION
-    } else if has_grimsel {
+    } else if grimsel.is_some() {
         GRIMSEL_RECORD_VERSION
     } else if specs.clone().any(|spec| !spec.mach.is_empty()) {
         MACH_RECORD_VERSION
@@ -1427,6 +1433,7 @@ impl Record {
             MACH_RECORD_VERSION,
             GRIMSEL_RECORD_VERSION,
             NATIVE_FS_MODE_RECORD_VERSION,
+            GRIMSEL_TASK_ID_ENV_RECORD_VERSION,
         ]
         .contains(&stamped.version)
         {
@@ -1474,7 +1481,7 @@ impl Record {
             holds_secret_source_keys(&record.secret_source, &record.egress, &record.remote_mcp),
             record.enforcement,
             egress::holds_secret_type(&record.egress, &record.remote_mcp),
-            record.grimsel.is_some(),
+            record.grimsel.as_ref(),
         );
         if record.version != expected {
             return Err(ConfigError::RecordVersion {
@@ -2207,7 +2214,7 @@ mod tests {
                             false,
                             Enforcement::Enforce,
                             false,
-                            false,
+                            None,
                         ),
                         expected_version
                     );
@@ -2266,7 +2273,7 @@ mod tests {
                 false,
                 Enforcement::Enforce,
                 false,
-                false,
+                None,
             ),
             MCP_ARGUMENT_WILDCARDS_RECORD_VERSION
         );
@@ -2809,7 +2816,7 @@ native-filesystem-policy = false
                                     false,
                                     Enforcement::Enforce,
                                     false,
-                                    false,
+                                    None,
                                 ),
                                 27
                             );
@@ -3951,7 +3958,7 @@ env = {}
                 false,
                 Enforcement::Enforce,
                 false,
-                false,
+                None,
             )
         };
         assert_eq!(version(true), TOOL_CALLS_RECORD_VERSION);
@@ -3961,7 +3968,7 @@ env = {}
     /// A foreign version refuses, and the refusal names BOTH versions.
     #[test]
     fn a_record_from_another_format_is_refused() {
-        for found in [RECORD_VERSION - 1, NATIVE_FS_MODE_RECORD_VERSION + 1] {
+        for found in [RECORD_VERSION - 1, GRIMSEL_TASK_ID_ENV_RECORD_VERSION + 1] {
             let text = format!("version = {found}\n");
 
             let error = parsed_record(&text).expect_err("a foreign version must be refused");
@@ -6709,14 +6716,15 @@ heartbeat_interval_secs = 15
             );
         }
         // An unknown later version stays refused.
+        let future_version = GRIMSEL_TASK_ID_ENV_RECORD_VERSION + 1;
         let future = serialized.replacen(
             &format!("version = {NATIVE_FS_MODE_RECORD_VERSION}"),
-            "version = 47",
+            &format!("version = {future_version}"),
             1,
         );
         assert!(matches!(
             Record::parse(&future, Path::new("record.toml")),
-            Err(ConfigError::RecordVersion { found: 47, .. })
+            Err(ConfigError::RecordVersion { found, .. }) if found == future_version
         ));
         // A record holding a mode without the policy is refused on read.
         let detached = serialized.replacen(
@@ -6761,6 +6769,114 @@ heartbeat_interval_secs = 15
         assert_eq!(
             Record::parse(&serialized, Path::new("record.toml")).expect("parse"),
             explicit.record
+        );
+    }
+
+    #[test]
+    fn grimsel_task_id_env_stores_record_version_47_and_older_versions_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).expect("work dir");
+
+        let build_request = |toml_body: &str, name: &str| {
+            let cfg_path = work.join(format!("{name}.toml"));
+            std::fs::write(&cfg_path, toml_body).expect("write config");
+            let contract = RunContract::read(&cfg_path, &work).expect("read contract");
+            let (mut root, _lock) =
+                crate::record::layout::BoxRoot::lock_directory(contract.box_directory())
+                    .expect("lock box");
+            root.settle_identity(None).expect("settle box identity");
+            contract.into_request(&root).expect("build request")
+        };
+
+        // 1. Existing version 45 record without `task_id_env` still parses cleanly.
+        let v45_box = dir.path().join("box-v45");
+        let config_v45 = format!(
+            "name = \"v45-box\"\nbox_dir = {:?}\n\
+             [grimsel]\nurl = \"http://127.0.0.1:8080\"\nagent_id = \"agent-a\"\n\
+             [agent]\ncommand = [\"/bin/true\"]\n",
+            v45_box
+        );
+        let v45_req = build_request(&config_v45, "v45");
+        assert_eq!(v45_req.record.version, GRIMSEL_RECORD_VERSION);
+        let v45_toml = v45_req.record.to_toml().expect("serialize v45");
+        assert!(!v45_toml.contains("task_id_env"));
+        assert_eq!(
+            Record::parse(&v45_toml, Path::new("record.toml")).expect("parse v45"),
+            v45_req.record
+        );
+
+        // 2. Setting `task_id_env` bumps the record version to 47 and round-trips cleanly.
+        let v47_box = dir.path().join("box-v47");
+        let config_v47 = format!(
+            "name = \"v47-box\"\nbox_dir = {:?}\n\
+             [grimsel]\nurl = \"http://127.0.0.1:8080\"\nagent_id = \"agent-a\"\n\
+             task_id_env = \"CUSTOM_TASK_ID\"\n\
+             [agent]\ncommand = [\"/bin/true\"]\n",
+            v47_box
+        );
+        let v47_req = build_request(&config_v47, "v47");
+        assert_eq!(v47_req.record.version, GRIMSEL_TASK_ID_ENV_RECORD_VERSION);
+        assert_eq!(GRIMSEL_TASK_ID_ENV_RECORD_VERSION, 47);
+        let v47_toml = v47_req.record.to_toml().expect("serialize v47");
+        assert!(
+            v47_toml.contains("task_id_env = \"CUSTOM_TASK_ID\""),
+            "{v47_toml}"
+        );
+        assert_eq!(
+            Record::parse(&v47_toml, Path::new("record.toml")).expect("parse v47"),
+            v47_req.record
+        );
+
+        // 3. Forging an older version (45 or 46) on a record holding `task_id_env` is refused.
+        for older in [GRIMSEL_RECORD_VERSION, NATIVE_FS_MODE_RECORD_VERSION] {
+            let forged = v47_toml.replacen(
+                &format!("version = {GRIMSEL_TASK_ID_ENV_RECORD_VERSION}"),
+                &format!("version = {older}"),
+                1,
+            );
+            assert!(
+                matches!(
+                    Record::parse(&forged, Path::new("record.toml")),
+                    Err(ConfigError::RecordVersion { found, expected })
+                        if found == older && expected == GRIMSEL_TASK_ID_ENV_RECORD_VERSION
+                ),
+                "version {older} must be refused for a record carrying task_id_env"
+            );
+        }
+
+        // 4. An unknown newer version (48) is refused.
+        let future_version = GRIMSEL_TASK_ID_ENV_RECORD_VERSION + 1;
+        let future = v47_toml.replacen(
+            &format!("version = {GRIMSEL_TASK_ID_ENV_RECORD_VERSION}"),
+            &format!("version = {future_version}"),
+            1,
+        );
+        assert!(matches!(
+            Record::parse(&future, Path::new("record.toml")),
+            Err(ConfigError::RecordVersion { found, .. }) if found == future_version
+        ));
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        feature = "native-filesystem-policy"
+    ))]
+    #[test]
+    fn grimsel_task_id_env_with_read_write_mode_uses_record_version_47() {
+        let request = native_mode_request(
+            "[experimental-features]\nnative-filesystem-policy = true\n\
+             native-filesystem-mode = \"read-write\"\n\
+             [grimsel]\nurl = \"http://127.0.0.1:8080\"\nagent_id = \"agent-a\"\n\
+             task_id_env = \"CUSTOM_TASK_ID\"\n",
+        )
+        .expect("combined read-write and task_id_env request");
+        assert_eq!(request.record.version, GRIMSEL_TASK_ID_ENV_RECORD_VERSION);
+        let serialized = request.record.to_toml().expect("serialize combined");
+        assert_eq!(
+            Record::parse(&serialized, Path::new("record.toml")).expect("parse combined"),
+            request.record
         );
     }
 }

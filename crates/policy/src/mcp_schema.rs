@@ -17,6 +17,10 @@ const SCHEMA_STUB_NAMESPACE: &str = "Server";
 
 /// A generated record whose undeclared input fields are opaque to policy.
 pub(crate) const OPEN_RECORD_ANNOTATION: &str = "box_open_record";
+/// A generated `Set<String>` lowered from an untyped JSON Schema array.
+pub(crate) const UNTYPED_ARRAY_ANNOTATION: &str = "box_untyped_array";
+/// A generated `Long` (or `Set<Long>`) lowered from a JSON Schema `number`.
+pub(crate) const LOWERED_NUMBER_ANNOTATION: &str = "box_lowered_number";
 
 #[derive(Debug)]
 struct GeneratedShape {
@@ -426,6 +430,11 @@ fn generate_from_tools(server: &str, tools_list: &str) -> Result<String, McpSche
             &tools_with_output,
             &argument_names,
         );
+        annotate_lowered_types(
+            &mut definition_value,
+            &server_namespace,
+            &compatible_tools_list,
+        );
         *definition = serde_json::from_value(definition_value).map_err(|_| {
             McpSchemaError::GeneratedShape {
                 server: server.to_string(),
@@ -797,8 +806,19 @@ fn mark_open_records(tools_list: &str) -> Result<(String, String), &'static str>
                         .as_array()
                         .is_some_and(|types| types.iter().any(|ty| ty == "object"))
             });
-        if is_object && object.get("additionalProperties") != Some(&serde_json::Value::Bool(false))
-        {
+        let explicitly_open = matches!(
+            object.get("additionalProperties"),
+            Some(serde_json::Value::Bool(true) | serde_json::Value::Object(_))
+        );
+        let non_root_free_object = !root
+            && is_object
+            && object.get("additionalProperties") != Some(&serde_json::Value::Bool(false))
+            && match object.get("properties") {
+                None => true,
+                Some(serde_json::Value::Object(props)) => props.is_empty(),
+                Some(_) => false,
+            };
+        if is_object && (explicitly_open || non_root_free_object) {
             // Dynamic keys cannot be named by typed policy; their declared siblings still can.
             if object
                 .get("additionalProperties")
@@ -884,29 +904,110 @@ fn mark_open_records(tools_list: &str) -> Result<(String, String), &'static str>
     Ok((response.to_string(), marker))
 }
 
-/// Replace the generator-only property with metadata on each open record's common type.
-fn annotate_open_records(namespace: &mut serde_json::Value, marker: &str) {
-    let Some(types) = namespace
-        .get_mut("commonTypes")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
-    };
-    for ty in types.values_mut() {
-        if ty
-            .get_mut("attributes")
-            .and_then(serde_json::Value::as_object_mut)
-            .is_some_and(|attributes| attributes.remove(marker).is_some())
-        {
-            ty["annotations"] = serde_json::json!({OPEN_RECORD_ANNOTATION: "true"});
+/// Replace the generator-only property with metadata on each open record.
+fn annotate_open_records(value: &mut serde_json::Value, marker: &str) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if object
+                .get_mut("attributes")
+                .and_then(serde_json::Value::as_object_mut)
+                .is_some_and(|attributes| attributes.remove(marker).is_some())
+            {
+                insert_annotation(object, OPEN_RECORD_ANNOTATION);
+            }
+            for child in object.values_mut() {
+                annotate_open_records(child, marker);
+            }
         }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                annotate_open_records(child, marker);
+            }
+        }
+        _ => {}
     }
 }
 
-/// Recursively lower schema nodes: remove `enum`, and lower each `type` to base types.
+fn insert_annotation(object: &mut serde_json::Map<String, serde_json::Value>, annotation: &str) {
+    let annotations = object
+        .entry("annotations".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(map) = annotations.as_object_mut() {
+        map.insert(
+            annotation.to_string(),
+            serde_json::Value::String("true".to_string()),
+        );
+    }
+}
+
+/// Whether a JSON Schema node is an array with no element type constraint (`items` absent, `true`,
+/// or an unconstrained object without type/ref/union/enum/properties/prefixItems).
+fn is_untyped_array_schema(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let has_array_type = map.get("type").is_some_and(|ty| {
+        ty == "array"
+            || ty
+                .as_array()
+                .is_some_and(|types| types.iter().any(|ty| ty == "array"))
+    });
+    if !has_array_type || map.contains_key("prefixItems") {
+        return false;
+    }
+    match map.get("items") {
+        None | Some(serde_json::Value::Bool(true)) => true,
+        Some(serde_json::Value::Object(items)) => !items.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "type"
+                    | "$ref"
+                    | "anyOf"
+                    | "oneOf"
+                    | "allOf"
+                    | "enum"
+                    | "const"
+                    | "properties"
+                    | "prefixItems"
+            )
+        }),
+        Some(_) => false,
+    }
+}
+
+/// Whether a JSON Schema node lowers a JSON floating-point `number`/`float` to Cedar `Long`.
+fn is_lowered_number_schema(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    match map.get("type") {
+        Some(serde_json::Value::String(kind)) => kind == "number" || kind == "float",
+        Some(serde_json::Value::Array(kinds)) => {
+            let mut has_number = false;
+            let mut non_null_distinct = 0usize;
+            for kind in kinds.iter().filter_map(serde_json::Value::as_str) {
+                if kind == "null" {
+                    continue;
+                }
+                if kind == "number" || kind == "float" {
+                    has_number = true;
+                }
+                non_null_distinct += 1;
+            }
+            // Single-type nullable `["number", "null"]` or `["number", "integer"]` collapses to Long.
+            has_number
+                && (non_null_distinct == 1
+                    || kinds
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .all(|k| matches!(k, "number" | "float" | "integer" | "null")))
+        }
+        _ => false,
+    }
+}
+
+/// Recursively lower schema nodes: lower untyped arrays to `items: {"type": "string"}`, remove
+/// `enum`, and lower each `type` to base types.
 fn lower_schema_node(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
+            if is_untyped_array_schema(map) {
+                map.insert("items".to_string(), serde_json::json!({"type": "string"}));
+            }
             map.remove("enum");
             if let Some(ty) = map.get("type").and_then(lower_type) {
                 map.insert("type".to_string(), ty);
@@ -918,6 +1019,425 @@ fn lower_schema_node(value: &mut serde_json::Value) {
         serde_json::Value::Array(items) => {
             for child in items {
                 lower_schema_node(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Annotate attributes lowered from untyped JSON arrays (`@box_untyped_array`) and JSON
+/// floating-point `number` schemas (`@box_lowered_number`) by walking each tool's original JSON
+/// Schema alongside its generated Cedar namespace JSON.
+fn annotate_lowered_types(
+    namespace: &mut serde_json::Value,
+    server_namespace: &str,
+    original_tools_list: &str,
+) {
+    let Ok(response) = serde_json::from_str::<serde_json::Value>(original_tools_list) else {
+        return;
+    };
+    let mut shared_defs = BTreeMap::new();
+    let tools: Vec<&serde_json::Value> = match &response {
+        serde_json::Value::Object(object) => match object.get("result") {
+            Some(serde_json::Value::Object(result)) => {
+                collect_defs(result, &mut shared_defs);
+                result
+                    .get("tools")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|tools| tools.iter().collect())
+                    .unwrap_or_default()
+            }
+            Some(_) => Vec::new(),
+            None => {
+                collect_defs(object, &mut shared_defs);
+                vec![&response]
+            }
+        },
+        serde_json::Value::Array(tools) => tools.iter().collect(),
+        _ => Vec::new(),
+    };
+
+    let Some(namespace_obj) = namespace.as_object_mut() else {
+        return;
+    };
+    let mut common_types = namespace_obj
+        .get_mut("commonTypes")
+        .and_then(serde_json::Value::as_object_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
+
+    if let Some(actions) = namespace_obj
+        .get_mut("actions")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for tool in tools {
+            let Some(tool_obj) = tool.as_object() else {
+                continue;
+            };
+            let Some(name) = tool_obj.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(input_schema) = tool_obj
+                .get("parameters")
+                .or_else(|| tool_obj.get("inputSchema"))
+            else {
+                continue;
+            };
+            let Some(input_attr) = actions
+                .get_mut(name)
+                .and_then(|action| action.pointer_mut("/appliesTo/context/attributes/input"))
+            else {
+                continue;
+            };
+            let mut defs = shared_defs.clone();
+            collect_defs(tool_obj, &mut defs);
+            if let Some(input_obj) = input_schema.as_object() {
+                collect_defs(input_obj, &mut defs);
+                if let Some(wrapped) = input_obj.get("json").and_then(serde_json::Value::as_object)
+                {
+                    collect_defs(wrapped, &mut defs);
+                }
+            }
+            let mut visited = BTreeSet::new();
+            annotate_cedar_node(
+                input_attr,
+                &mut common_types,
+                server_namespace,
+                input_schema,
+                &defs,
+                &mut visited,
+            );
+        }
+    }
+
+    if !common_types.is_empty()
+        && let Some(slot) = namespace_obj
+            .get_mut("commonTypes")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        *slot = common_types;
+    }
+}
+
+fn collect_defs(
+    container: &serde_json::Map<String, serde_json::Value>,
+    defs: &mut BTreeMap<String, serde_json::Value>,
+) {
+    if let Some(map) = container
+        .get("$defs")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (name, schema) in map {
+            defs.insert(name.clone(), schema.clone());
+        }
+    }
+}
+
+fn resolve_json_schema<'a>(
+    mut schema: &'a serde_json::Value,
+    defs: &'a BTreeMap<String, serde_json::Value>,
+) -> &'a serde_json::Value {
+    for _ in 0..32 {
+        let Some(obj) = schema.as_object() else {
+            break;
+        };
+        if let Some(wrapped) = obj.get("json") {
+            schema = wrapped;
+            continue;
+        }
+        if let Some(reference) = obj
+            .get("$ref")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|r| r.strip_prefix("#/$defs/"))
+            && let Some(target) = defs.get(reference)
+        {
+            schema = target;
+            continue;
+        }
+        break;
+    }
+    schema
+}
+
+fn common_type_name<'a>(
+    ty: &'a serde_json::Value,
+    common_types: &serde_json::Map<String, serde_json::Value>,
+    server_namespace: &str,
+) -> Option<&'a str> {
+    let raw = match ty.get("type").and_then(serde_json::Value::as_str)? {
+        "EntityOrCommon" => ty.get("name").and_then(serde_json::Value::as_str)?,
+        "String" | "Long" | "Boolean" | "Bool" | "Record" | "Set" | "Entity" | "Extension" => {
+            return None;
+        }
+        name => name,
+    };
+    if common_types.contains_key(raw) {
+        return Some(raw);
+    }
+    let stripped = raw
+        .strip_prefix(server_namespace)
+        .and_then(|rest| rest.strip_prefix("::"))?;
+    common_types.contains_key(stripped).then_some(stripped)
+}
+
+fn resolved_cedar_kind<'a>(
+    ty: &'a serde_json::Value,
+    common_types: &'a serde_json::Map<String, serde_json::Value>,
+    server_namespace: &str,
+) -> &'a serde_json::Value {
+    let mut cur = ty;
+    for _ in 0..32 {
+        if let Some(name) = common_type_name(cur, common_types, server_namespace)
+            && let Some(next) = common_types.get(name)
+        {
+            cur = next;
+            continue;
+        }
+        break;
+    }
+    cur
+}
+
+fn is_union_record(ty: &serde_json::Value) -> bool {
+    let Some(attributes) = ty.get("attributes").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    !attributes.is_empty()
+        && attributes.keys().all(|k| {
+            k.strip_prefix("typeChoice").is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+}
+
+fn is_array_of_lowered_number(
+    map: &serde_json::Map<String, serde_json::Value>,
+    defs: &BTreeMap<String, serde_json::Value>,
+) -> bool {
+    let has_array_type = map.get("type").is_some_and(|ty| {
+        ty == "array"
+            || ty
+                .as_array()
+                .is_some_and(|types| types.iter().any(|ty| ty == "array"))
+    });
+    if !has_array_type {
+        return false;
+    }
+    map.get("items")
+        .map(|items| resolve_json_schema(items, defs))
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(is_lowered_number_schema)
+}
+
+fn is_cedar_long(ty: &serde_json::Value) -> bool {
+    match ty.get("type").and_then(serde_json::Value::as_str) {
+        Some("Long" | "__cedar::Long") => true,
+        Some("EntityOrCommon") => matches!(
+            ty.get("name").and_then(serde_json::Value::as_str),
+            Some("Long" | "__cedar::Long")
+        ),
+        _ => false,
+    }
+}
+
+fn annotate_cedar_attribute(
+    attr: &mut serde_json::Value,
+    common_types: &serde_json::Map<String, serde_json::Value>,
+    server_namespace: &str,
+    prop_json: &serde_json::Value,
+    defs: &BTreeMap<String, serde_json::Value>,
+) {
+    let prop_json = resolve_json_schema(prop_json, defs);
+    let Some(prop_map) = prop_json.as_object() else {
+        return;
+    };
+    let resolved = resolved_cedar_kind(attr, common_types, server_namespace);
+    let cedar_kind = resolved.get("type").and_then(serde_json::Value::as_str);
+    let add_untyped_array = is_untyped_array_schema(prop_map) && cedar_kind == Some("Set");
+    let add_lowered_number = (is_lowered_number_schema(prop_map) && is_cedar_long(resolved))
+        || (is_array_of_lowered_number(prop_map, defs)
+            && cedar_kind == Some("Set")
+            && resolved
+                .get("element")
+                .map(|el| resolved_cedar_kind(el, common_types, server_namespace))
+                .is_some_and(is_cedar_long));
+    if let Some(attr_obj) = attr.as_object_mut() {
+        if add_untyped_array {
+            insert_annotation(attr_obj, UNTYPED_ARRAY_ANNOTATION);
+        }
+        if add_lowered_number {
+            insert_annotation(attr_obj, LOWERED_NUMBER_ANNOTATION);
+        }
+    }
+}
+
+fn annotate_cedar_node(
+    cedar_ty: &mut serde_json::Value,
+    common_types: &mut serde_json::Map<String, serde_json::Value>,
+    server_namespace: &str,
+    json_schema: &serde_json::Value,
+    defs: &BTreeMap<String, serde_json::Value>,
+    visited: &mut BTreeSet<String>,
+) {
+    let json_schema = resolve_json_schema(json_schema, defs);
+    if let Some(name) =
+        common_type_name(cedar_ty, common_types, server_namespace).map(str::to_string)
+    {
+        if !visited.insert(name.clone()) {
+            return;
+        }
+        if let Some(mut target) = common_types.remove(&name) {
+            annotate_cedar_node(
+                &mut target,
+                common_types,
+                server_namespace,
+                json_schema,
+                defs,
+                visited,
+            );
+            common_types.insert(name.clone(), target);
+        }
+        visited.remove(&name);
+        return;
+    }
+
+    let Some(json_obj) = json_schema.as_object() else {
+        return;
+    };
+
+    if is_union_record(cedar_ty) {
+        let mut alternatives: Vec<serde_json::Value> = Vec::new();
+        for keyword in ["anyOf", "oneOf"] {
+            if let Some(items) = json_obj.get(keyword).and_then(serde_json::Value::as_array) {
+                alternatives.extend(items.iter().cloned());
+            }
+        }
+        if alternatives.is_empty()
+            && let Some(kinds) = json_obj.get("type").and_then(serde_json::Value::as_array)
+        {
+            for kind in kinds.iter().filter_map(serde_json::Value::as_str) {
+                if kind == "null" {
+                    continue;
+                }
+                let mut branch = json_obj.clone();
+                branch.insert(
+                    "type".to_string(),
+                    serde_json::Value::String(kind.to_string()),
+                );
+                alternatives.push(serde_json::Value::Object(branch));
+            }
+        }
+        if let Some(attributes) = cedar_ty
+            .get_mut("attributes")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for choice_attr in attributes.values_mut() {
+                let resolved = resolved_cedar_kind(choice_attr, common_types, server_namespace);
+                let is_long = is_cedar_long(resolved);
+                let resolved_kind = resolved
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                if is_long {
+                    if alternatives.iter().any(|alt| {
+                        resolve_json_schema(alt, defs)
+                            .as_object()
+                            .is_some_and(is_lowered_number_schema)
+                    }) && let Some(obj) = choice_attr.as_object_mut()
+                    {
+                        insert_annotation(obj, LOWERED_NUMBER_ANNOTATION);
+                    }
+                    continue;
+                }
+                match resolved_kind.as_deref() {
+                    Some("Set") => {
+                        if let Some(alt) = alternatives.iter().find(|alt| {
+                            resolve_json_schema(alt, defs).as_object().is_some_and(|m| {
+                                m.get("type").and_then(serde_json::Value::as_str) == Some("array")
+                            })
+                        }) {
+                            annotate_cedar_attribute(
+                                choice_attr,
+                                common_types,
+                                server_namespace,
+                                alt,
+                                defs,
+                            );
+                            annotate_cedar_node(
+                                choice_attr,
+                                common_types,
+                                server_namespace,
+                                alt,
+                                defs,
+                                visited,
+                            );
+                        }
+                    }
+                    Some("Record") => {
+                        if let Some(alt) = alternatives.iter().find(|alt| {
+                            resolve_json_schema(alt, defs).as_object().is_some_and(|m| {
+                                m.get("type").and_then(serde_json::Value::as_str) == Some("object")
+                                    || m.contains_key("properties")
+                            })
+                        }) {
+                            annotate_cedar_node(
+                                choice_attr,
+                                common_types,
+                                server_namespace,
+                                alt,
+                                defs,
+                                visited,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return;
+    }
+
+    match cedar_ty.get("type").and_then(serde_json::Value::as_str) {
+        Some("Record") => {
+            let Some(properties) = json_obj
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+            else {
+                return;
+            };
+            let Some(attributes) = cedar_ty
+                .get_mut("attributes")
+                .and_then(serde_json::Value::as_object_mut)
+            else {
+                return;
+            };
+            for (prop_name, attr) in attributes.iter_mut() {
+                if let Some(prop_json) = properties.get(prop_name) {
+                    annotate_cedar_attribute(attr, common_types, server_namespace, prop_json, defs);
+                    annotate_cedar_node(
+                        attr,
+                        common_types,
+                        server_namespace,
+                        prop_json,
+                        defs,
+                        visited,
+                    );
+                }
+            }
+        }
+        Some("Set") => {
+            if !is_untyped_array_schema(json_obj)
+                && let (Some(element), Some(items)) =
+                    (cedar_ty.get_mut("element"), json_obj.get("items"))
+            {
+                annotate_cedar_node(
+                    element,
+                    common_types,
+                    server_namespace,
+                    items,
+                    defs,
+                    visited,
+                );
             }
         }
         _ => {}
@@ -982,7 +1502,14 @@ const SCHEMA_KEYWORDS: [&str; 6] = [
 
 /// The record fields that the generator and [`declare_reply_output`] add, which no argument
 /// identifier may take.
-const GENERATED_FIELDS: [&str; 4] = ["input", "output", "reply", "structured"];
+const GENERATED_FIELDS: [&str; 6] = [
+    "input",
+    "output",
+    "reply",
+    "structured",
+    "outcome",
+    "content_sha256",
+];
 
 /// `tools_list` with each input argument name that is not a Cedar identifier renamed to one, and
 /// the exact name of each renamed identifier. `tools_list` is unchanged when it does not parse.
@@ -1571,7 +2098,9 @@ fn declare_reply_output(value: &mut serde_json::Value, tools_with_output: &BTree
         {
             let generated = attributes.remove("output");
             let mut output = serde_json::json!({
-                "reply": { "type": "String" }
+                "reply": { "type": "String" },
+                "outcome": { "type": "String", "required": false },
+                "content_sha256": { "type": "String", "required": false }
             });
             if let Some(mut structured) = generated.filter(|_| tools_with_output.contains(name)) {
                 structured["required"] = serde_json::Value::Bool(false);
@@ -2248,9 +2777,11 @@ mod tests {
             .pointer("/actions/lookup/appliesTo/context/attributes/output/attributes")
             .and_then(serde_json::Value::as_object)
             .expect("Box declares the reply output");
+        let mut keys: Vec<&str> = output.keys().map(String::as_str).collect();
+        keys.sort_unstable();
         assert_eq!(
-            output.keys().collect::<Vec<_>>(),
-            ["reply", "structured"],
+            keys,
+            ["content_sha256", "outcome", "reply", "structured"],
             "{namespace:#}"
         );
         assert!(
@@ -2264,7 +2795,14 @@ mod tests {
     #[test]
     fn no_argument_identifier_can_take_a_name_box_or_the_generator_adds() {
         let names = ArgumentNames::for_response(&serde_json::json!({"result": {"tools": []}}));
-        for field in ["input", "output", "reply", "structured"] {
+        for field in [
+            "input",
+            "output",
+            "reply",
+            "structured",
+            "outcome",
+            "content_sha256",
+        ] {
             assert!(names.taken.contains(field), "{field} is reserved");
         }
     }

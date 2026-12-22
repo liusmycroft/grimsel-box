@@ -84,6 +84,9 @@ fn call(engine: &PolicyEngine, tool: &str, arguments: Value) -> Decision {
                 tool: Some(tool),
                 prompt: None,
                 uri: None,
+                is_error: false,
+                outcome: None,
+                content_sha256: None,
             },
         )
         .expect("the coarse response records");

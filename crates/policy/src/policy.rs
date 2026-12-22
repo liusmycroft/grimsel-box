@@ -236,7 +236,9 @@ impl AuthorityBackend {
             Self::Local(local) => local.refine_tool_call_with_schema(
                 governed, principal, request, identity, server, fragment,
             ),
-            Self::Remote(remote) => remote.refine_tool_call(governed, principal, request, identity),
+            Self::Remote(remote) => remote.refine_tool_call_with_schema(
+                governed, principal, request, identity, server, fragment,
+            ),
         }
     }
 
@@ -245,10 +247,16 @@ impl AuthorityBackend {
         response: crate::PendingToolResponse,
         reply: crate::McpReply,
         structured: Option<&serde_json::Value>,
+        outcome: Option<&str>,
+        content_sha256: Option<&str>,
     ) -> Result<(), PolicyError> {
         match self {
-            Self::Local(local) => local.record_tool_response(response, reply, structured),
-            Self::Remote(remote) => remote.record_tool_response(response, reply, structured),
+            Self::Local(local) => {
+                local.record_tool_response(response, reply, structured, outcome, content_sha256)
+            }
+            Self::Remote(remote) => {
+                remote.record_tool_response(response, reply, structured, outcome, content_sha256)
+            }
         }
     }
 
@@ -1365,7 +1373,8 @@ impl PolicyEngine {
         response: crate::PendingToolResponse,
         reply: crate::McpReply,
     ) -> Result<(), PolicyError> {
-        self.authority.record_tool_response(response, reply, None)
+        self.authority
+            .record_tool_response(response, reply, None, None, None)
     }
 
     /// Record the `::response` of one per-tool `tools/call`, with `output.reply` and
@@ -1375,10 +1384,15 @@ impl PolicyEngine {
         response: crate::PendingToolResponse,
         reply: &serde_json::Value,
     ) -> Result<(), PolicyError> {
+        let mcp_reply = crate::McpReply::of_reply(reply);
+        let metadata = (mcp_reply == crate::McpReply::Result)
+            .then(|| crate::outcome::extract_mcp_reply_output(reply));
         self.authority.record_tool_response(
             response,
-            crate::McpReply::of_reply(reply),
+            mcp_reply,
             reply.pointer("/result/structuredContent"),
+            metadata.as_ref().map(|(outcome, _)| outcome.as_str()),
+            metadata.as_ref().map(|(_, sha)| sha.as_str()),
         )
     }
 }

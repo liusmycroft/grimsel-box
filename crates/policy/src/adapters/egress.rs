@@ -82,7 +82,13 @@ impl EgressPolicyInterceptor {
     /// Refuse a call to a tracked server unless its accepted `tools/list` names `tool` exactly.
     fn require_accepted_tool(&self, server: &str, tool: &str) -> Result<(), String> {
         match self.catalogs.require_listed(server, tool) {
-            Ok(()) | Err(CatalogRefusal::Undeclared) => Ok(()),
+            Ok(()) => Ok(()),
+            Err(CatalogRefusal::Undeclared) if !self.policy.is_remote() => Ok(()),
+            Err(refusal @ CatalogRefusal::Undeclared) => Err(format!(
+                "mcp-catalog (server {:?} tool {:?}): {refusal}",
+                diagnostic_context(server),
+                diagnostic_context(tool)
+            )),
             Err(refusal @ CatalogRefusal::NotListed) => Err(format!(
                 "mcp-catalog (server {:?} tool {:?}): {refusal}",
                 diagnostic_context(server),
@@ -168,6 +174,14 @@ impl EgressPolicyInterceptor {
                     &arguments,
                 ) {
                     Ok(decision) => decision,
+                    Err(CatalogRefusal::Undeclared) if self.policy.is_remote() => {
+                        return Err(format!(
+                            "mcp-catalog (server {:?} tool {:?}): {}",
+                            diagnostic_context(server),
+                            diagnostic_context(tool),
+                            CatalogRefusal::Undeclared,
+                        ));
+                    }
                     Err(CatalogRefusal::Undeclared) => self.policy.refine_tool_call(
                         &self.governed,
                         &self.principal,
@@ -449,6 +463,7 @@ fn tools_list_event(
 /// The MCP identity of an `http:request` that carried an `mcp:call`, kept so the delivery outcome
 /// can record the `mcp:call::response` leg for a remote (http) MCP server. Owned,
 /// because the source `McpFrame` is borrowed for the request only.
+#[derive(Clone)]
 struct McpCallIdentity {
     server: String,
     method: String,
@@ -564,20 +579,29 @@ struct LocalPolicyEffectPermit {
     tool_leg: Option<Arc<Mutex<ToolLeg>>>,
 }
 
-/// What the request's outcome did with the coarse `mcp:call::response`.
+/// Transport-level outcome of the HTTP exchange carrying an MCP act call.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CoarseLeg {
+enum TransportLeg {
     Pending,
-    Recorded,
+    Delivered { http_status: Option<u16> },
     Skipped,
 }
 
-/// The tool's pending `::response`, which the request permit or its reply observer records,
-/// whichever ends second.
+/// Coarse `mcp:call` leg deferred until the reply observer finishes reading the body.
+struct DeferredCoarseMcp {
+    governed: GovernedBox,
+    principal: Principal,
+    request_id: RequestId,
+    identity: McpCallIdentity,
+}
+
+/// The MCP call's pending coarse and per-tool outcomes, settled when both the transport outcome
+/// and the reply observer have completed (whichever ends second).
 struct ToolLeg {
     policy: Arc<PolicyEngine>,
-    coarse: CoarseLeg,
+    transport: TransportLeg,
     reply: Option<ReplyEnd>,
+    coarse: Option<DeferredCoarseMcp>,
     response: Option<PendingToolResponse>,
 }
 
@@ -585,41 +609,109 @@ struct ToolLeg {
 enum ReplyEnd {
     /// The server's JSON-RPC reply.
     Reply(serde_json::Value),
-    /// No reply was read: the stream ended without one, was cut off, or was over the limit.
+    /// The HTTP response body ended without a valid matching JSON-RPC reply (unparseable JSON,
+    /// missing/mismatched `id`, or premature SSE EOF).
+    Malformed,
+    /// No reply was read: the observer was abandoned or dropped before the stream finished.
     Indeterminate,
 }
 
 impl ToolLeg {
-    fn settle(&mut self) {
-        let recorded = match (self.coarse, &self.reply) {
-            (CoarseLeg::Skipped, _) => {
+    fn settle(&mut self) -> Result<(), PolicyError> {
+        let (http_status, reply) = match (self.transport, &self.reply) {
+            (TransportLeg::Skipped, _) => {
+                self.coarse = None;
                 self.response = None;
-                return;
+                return Ok(());
             }
-            (CoarseLeg::Recorded, Some(end)) => {
-                let Some(response) = self.response.take() else {
-                    return;
-                };
-                match end {
-                    ReplyEnd::Reply(reply) => self.policy.record_tool_reply(response, reply),
-                    ReplyEnd::Indeterminate => self
-                        .policy
-                        .record_tool_response(response, McpReply::Indeterminate),
+            (TransportLeg::Delivered { http_status }, Some(reply)) => (http_status, reply),
+            _ => return Ok(()),
+        };
+
+        let http_error = http_status.is_some_and(|code| code >= 400);
+        let mcp_reply = match reply {
+            ReplyEnd::Reply(frame) => {
+                let parsed = McpReply::of_reply(frame);
+                if parsed == McpReply::Indeterminate
+                    && crate::outcome::is_malformed_mcp_reply(frame)
+                {
+                    McpReply::ProtocolError
+                } else {
+                    parsed
                 }
             }
-            _ => return,
+            ReplyEnd::Malformed => McpReply::ProtocolError,
+            ReplyEnd::Indeterminate => McpReply::Indeterminate,
         };
-        if recorded.is_err() {
-            unconfirmed();
-        }
+        let is_error = http_error || mcp_reply != McpReply::Result;
+
+        let (coarse_res, coarse_recorded) = match self.coarse.take() {
+            Some(coarse) => {
+                let metadata = (!is_error && mcp_reply == McpReply::Result)
+                    .then(|| match reply {
+                        ReplyEnd::Reply(frame) => Some(McpReply::extract_output(frame)),
+                        ReplyEnd::Malformed | ReplyEnd::Indeterminate => None,
+                    })
+                    .flatten();
+                let res = self.policy.record(
+                    &coarse.governed,
+                    &coarse.principal,
+                    &coarse.request_id,
+                    &Outcome::Mcp {
+                        server: &coarse.identity.server,
+                        method: &coarse.identity.method,
+                        tool: coarse.identity.tool.as_deref(),
+                        prompt: coarse.identity.prompt.as_deref(),
+                        uri: coarse.identity.uri.as_deref(),
+                        is_error,
+                        outcome: metadata.as_ref().map(|(o, _)| o.as_str()),
+                        content_sha256: metadata.as_ref().map(|(_, h)| h.as_str()),
+                    },
+                );
+                let ok = matches!(res, Ok(()) | Err(PolicyError::OutcomeKept(_)));
+                (res, ok)
+            }
+            None => (Ok(()), true),
+        };
+
+        let tool_res = match self.response.take() {
+            Some(response) if coarse_recorded => {
+                if http_error {
+                    let err_reply = if mcp_reply.is_error() {
+                        mcp_reply
+                    } else {
+                        McpReply::ProtocolError
+                    };
+                    self.policy.record_tool_response(response, err_reply)
+                } else {
+                    match reply {
+                        ReplyEnd::Reply(frame) if mcp_reply == McpReply::ProtocolError => self
+                            .policy
+                            .record_tool_response(response, McpReply::ProtocolError),
+                        ReplyEnd::Reply(frame) => self.policy.record_tool_reply(response, frame),
+                        ReplyEnd::Malformed => self
+                            .policy
+                            .record_tool_response(response, McpReply::ProtocolError),
+                        ReplyEnd::Indeterminate => self
+                            .policy
+                            .record_tool_response(response, McpReply::Indeterminate),
+                    }
+                }
+            }
+            _ => Ok(()),
+        };
+
+        coarse_res.and(tool_res)
     }
 
-    fn set_coarse(leg: &Mutex<Self>, coarse: CoarseLeg) {
+    fn set_transport(leg: &Mutex<Self>, transport: TransportLeg) -> Result<(), PolicyError> {
         let Ok(mut leg) = leg.lock() else {
-            return unconfirmed();
+            return Err(PolicyError::Evaluation(
+                "MCP tool leg lock poisoned".to_string(),
+            ));
         };
-        leg.coarse = coarse;
-        leg.settle();
+        leg.transport = transport;
+        leg.settle()
     }
 
     fn set_reply(leg: &Mutex<Self>, reply: ReplyEnd) {
@@ -629,7 +721,9 @@ impl ToolLeg {
         if leg.reply.is_none() {
             leg.reply = Some(reply);
         }
-        leg.settle();
+        if leg.settle().is_err() {
+            unconfirmed();
+        }
     }
 }
 
@@ -757,7 +851,7 @@ impl EgressReplyObserver for ToolReplyObserver {
         let found = self.reader.reply_in(reply);
         ToolLeg::set_reply(
             &self.leg,
-            found.map_or(ReplyEnd::Indeterminate, ReplyEnd::Reply),
+            found.map_or(ReplyEnd::Malformed, ReplyEnd::Reply),
         );
     }
 
@@ -817,17 +911,15 @@ impl LocalPolicyEffectPermit {
     fn submit(mut self, outcome: EgressEffectOutcome) -> io::Result<()> {
         let tool_response = self.tool_response.take();
         let tool_leg = self.tool_leg.take();
-        // The tool's leg records only after `mcp:call::response` did, so the tool never counts a
-        // call `mcp:call` missed.
-        let mut coarse_recorded = false;
         let Some(request_id) = self.request_id.as_ref() else {
             // Response release and bootstrap resolution have no outcome event.
             if let Some(leg) = tool_leg {
-                ToolLeg::set_coarse(&leg, CoarseLeg::Skipped);
+                let _ = ToolLeg::set_transport(&leg, TransportLeg::Skipped);
             }
             return Ok(());
         };
         let delivery = delivery_of(outcome);
+        let http_status = reply_status_of(outcome);
         let recorded = match (&self.attempt, delivery) {
             // A permitted host that failed to resolve is a connect that did not open.
             (AttemptIdentity::Resolve { host, port }, _)
@@ -883,66 +975,71 @@ impl LocalPolicyEffectPermit {
                         method,
                         path,
                         delivery,
-                        status: reply_status_of(outcome),
+                        status: http_status,
                         intercepted: *intercepted,
                         websocket: *websocket,
                     },
                 );
-                // Record the `mcp:call::response` leg for a remote (http) MCP call, so temporal caps
-                // over `mcp:call::response` fire for http-transport servers too — the gateway twin of
-                // the stdio broker's `forward_server_frame` recording. Record for every
-                // delivery EXCEPT a definite `Failed`, exactly matching `outcome_kind(Outcome::Http)`:
-                // a `Partial` or `Indeterminate` delivery counts as a `::response` too. This is the
-                // soundness rule — an attacker who forces an uncertain outcome (e.g. a TLS reset after
-                // flush) must not be able to slip a call past an `mcp:call` cap when the same trick
-                // would not slip it past the `http:request` cap on the identical request. A completed
-                // call is a `response` whatever the server then replies (a JSON-RPC error is still
-                // `::response`, like a delivered `Http` request with a 500); only a definite `Failed`
-                // — the effect provably did not occur — records nothing.
-                match mcp.as_ref().zip(self.mcp_request_id.as_ref()) {
-                    Some((mcp, mcp_request_id)) if !matches!(delivery, Delivery::Failed) => {
-                        let coarse = self.policy.record(
-                            &self.governed,
-                            &self.principal,
-                            mcp_request_id,
-                            &Outcome::Mcp {
-                                server: &mcp.server,
-                                method: &mcp.method,
-                                tool: mcp.tool.as_deref(),
-                                prompt: mcp.prompt.as_deref(),
-                                uri: mcp.uri.as_deref(),
-                            },
-                        );
-                        // A kept coarse event appends later, and the tool's leg queues behind it.
-                        coarse_recorded =
-                            matches!(coarse, Ok(()) | Err(PolicyError::OutcomeKept(_)));
-                        let tool = match tool_response {
-                            // No reply observer took this call's response, so how it ended is
-                            // not known.
-                            Some(response) if coarse_recorded => self
-                                .policy
-                                .record_tool_response(response, McpReply::Indeterminate),
-                            _ => Ok(()),
-                        };
-                        http.and(coarse).and(tool)
+                if let Some(leg) = &tool_leg {
+                    let transport = if matches!(delivery, Delivery::Failed) {
+                        TransportLeg::Skipped
+                    } else {
+                        TransportLeg::Delivered { http_status }
+                    };
+                    let mcp_res = ToolLeg::set_transport(leg, transport);
+                    http.and(mcp_res)
+                } else {
+                    match mcp.as_ref().zip(self.mcp_request_id.as_ref()) {
+                        Some((mcp, mcp_request_id)) if !matches!(delivery, Delivery::Failed) => {
+                            let is_error = http_status.is_some_and(|code| code >= 400)
+                                || self.policy.is_remote();
+                            let coarse = self.policy.record(
+                                &self.governed,
+                                &self.principal,
+                                mcp_request_id,
+                                &Outcome::Mcp {
+                                    server: &mcp.server,
+                                    method: &mcp.method,
+                                    tool: mcp.tool.as_deref(),
+                                    prompt: mcp.prompt.as_deref(),
+                                    uri: mcp.uri.as_deref(),
+                                    is_error,
+                                    outcome: None,
+                                    content_sha256: None,
+                                },
+                            );
+                            // A kept coarse event appends later, and the tool's leg queues behind it.
+                            let coarse_recorded =
+                                matches!(coarse, Ok(()) | Err(PolicyError::OutcomeKept(_)));
+                            let tool = match tool_response {
+                                // No reply observer took this call's response.
+                                Some(response) if coarse_recorded => {
+                                    self.policy.record_tool_response(
+                                        response,
+                                        if is_error {
+                                            McpReply::ProtocolError
+                                        } else {
+                                            McpReply::Indeterminate
+                                        },
+                                    )
+                                }
+                                _ => Ok(()),
+                            };
+                            http.and(coarse).and(tool)
+                        }
+                        _ => http,
                     }
-                    _ => http,
                 }
             }
             // A message attempt whose outcome carries no delivery, or an unmapped
             // attempt: nothing truthful to record.
-            _ => Ok(()),
+            _ => {
+                if let Some(leg) = &tool_leg {
+                    let _ = ToolLeg::set_transport(leg, TransportLeg::Skipped);
+                }
+                Ok(())
+            }
         };
-        if let Some(leg) = tool_leg {
-            ToolLeg::set_coarse(
-                &leg,
-                if coarse_recorded {
-                    CoarseLeg::Recorded
-                } else {
-                    CoarseLeg::Skipped
-                },
-            );
-        }
 
         if let Err(err) = recorded {
             diagnostics::diag!(P0301, "policy outcome recording was not confirmed");
@@ -956,12 +1053,31 @@ impl LocalPolicyEffectPermit {
 
 impl EgressEffectPermit for LocalPolicyEffectPermit {
     fn reply_observer(&mut self, request_id: Option<&str>) -> Option<Box<dyn EgressReplyObserver>> {
-        let response = self.tool_response.take()?;
+        let coarse = match (&self.attempt, self.mcp_request_id.take()) {
+            (
+                AttemptIdentity::Http {
+                    mcp: Some(identity),
+                    ..
+                },
+                Some(mcp_request_id),
+            ) => Some(DeferredCoarseMcp {
+                governed: self.governed.clone(),
+                principal: self.principal.clone(),
+                request_id: mcp_request_id,
+                identity: identity.clone(),
+            }),
+            _ => None,
+        };
+        let response = self.tool_response.take();
+        if coarse.is_none() && response.is_none() {
+            return None;
+        }
         let leg = Arc::new(Mutex::new(ToolLeg {
             policy: Arc::clone(&self.policy),
-            coarse: CoarseLeg::Pending,
+            transport: TransportLeg::Pending,
             reply: None,
-            response: Some(response),
+            coarse,
+            response,
         }));
         self.tool_leg = Some(Arc::clone(&leg));
         Some(Box::new(ToolReplyObserver::new(leg, request_id)))
@@ -3937,6 +4053,12 @@ mod tests {
                     r#"{"ok":true,"server_ts_ns":1,"current_generation":1}"#.to_string(),
                 );
             }
+            if line.starts_with("GET /v1/schema/mcp ") {
+                return ("404 Not Found", "{}".to_string());
+            }
+            if line.starts_with("PUT /v1/schema/mcp/") {
+                return ("200 OK", r#"{"ok":true}"#.to_string());
+            }
             let ev = dbox_proto::event_from_json(&body["event"], 0).expect("valid wire event");
             let action = ev.action();
             let kind = ev.kind();
@@ -4010,11 +4132,35 @@ mod tests {
             crate::RemoteGrimselConfig::new(grimsel.url(), "agent-egress-budget", "team-dev");
         cfg.heartbeat_interval = Duration::from_secs(60);
         let policy = Arc::new(PolicyEngine::open_remote(cfg).expect("open remote"));
-        let interceptor = EgressPolicyInterceptor::into_handle(
+        let catalogs = Arc::new(crate::ToolCatalogs::new(
+            Arc::clone(&policy),
+            [("demo".to_string(), McpServerKind::Http)],
+        ));
+        let interceptor = EgressPolicyInterceptor::into_handle_with_discovery(
             Arc::clone(&policy),
             Principal::agent(),
             GovernedBox::assigned("test-box"),
+            vec![("mcp.example.com".to_string(), "demo".to_string())],
+            catalogs,
+            Arc::new(|| {}),
         );
+        let endpoint = [3u8; 32];
+        interceptor
+            .stage_mcp_catalog(
+                "demo",
+                McpListReply {
+                    endpoint,
+                    request_id: "1",
+                    session: Some("sess-budget"),
+                    cursor: None,
+                    body: br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[
+                        {"name":"allowed_1","inputSchema":{"type":"object","properties":{}}},
+                        {"name":"allowed_2","inputSchema":{"type":"object","properties":{}}},
+                        {"name":"blocked","inputSchema":{"type":"object","properties":{}}}
+                    ]}}"#,
+                },
+            )
+            .expect("stage demo catalog");
 
         let make_mcp_http = |tool: &'static str| EgressEffectAttempt::HttpRequest {
             host: "mcp.example.com",
@@ -4028,7 +4174,10 @@ mod tests {
                 tool,
                 arguments: "{}",
             }),
-            mcp_source: None,
+            mcp_source: Some(McpSource {
+                endpoint,
+                session: Some("sess-budget"),
+            }),
             websocket: false,
         };
 
@@ -4078,5 +4227,474 @@ mod tests {
             }),
             "expected zero-byte http:request::error settlement after MCP gate denial"
         );
+    }
+
+    #[test]
+    fn remote_egress_interceptor_enforces_strict_schema_and_reports_mcp_outcomes_and_errors() {
+        use crate::RemoteGrimselConfig;
+        use crate::policy::{MockGrimsel, default_mock_handler};
+
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-gw", "team-gw");
+        cfg.delegation_token = Some("deleg-gw".to_string());
+        cfg.task_id = Some("task-gw".to_string());
+        cfg.heartbeat_interval = std::time::Duration::from_secs(60);
+        let policy = Arc::new(PolicyEngine::open_remote(cfg).expect("open remote policy"));
+        let catalogs = Arc::new(ToolCatalogs::new(
+            Arc::clone(&policy),
+            [("svc".to_string(), McpServerKind::Http)],
+        ));
+        let interceptor = EgressPolicyInterceptor::into_handle_with_discovery(
+            Arc::clone(&policy),
+            Principal::agent(),
+            GovernedBox::assigned("gw-box"),
+            vec![("svc.mcp.internal".to_string(), "svc".to_string())],
+            catalogs,
+            Arc::new(|| {}),
+        );
+
+        let tools_list = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[
+            {"name":"submit","inputSchema":{
+                "type":"object",
+                "properties":{"item":{"type":"string"}},
+                "required":["item"]
+            }}
+        ]}}"#;
+        let endpoint = [7u8; 32];
+        interceptor
+            .stage_mcp_catalog(
+                "svc",
+                McpListReply {
+                    endpoint,
+                    request_id: "1",
+                    session: Some("sess-1"),
+                    cursor: None,
+                    body: tools_list,
+                },
+            )
+            .expect("catalog stages remotely");
+
+        let make_call = |args: &'static str| EgressEffectAttempt::HttpRequest {
+            host: "svc.mcp.internal",
+            port: 18100,
+            method: "POST",
+            path: "/mcp/svc",
+            body_bytes: args.len(),
+            intercepted: false,
+            websocket: false,
+            mcp: Some(McpFrame::ToolCall {
+                server: "svc",
+                tool: "submit",
+                arguments: args,
+            }),
+            mcp_source: Some(McpSource {
+                endpoint,
+                session: Some("sess-1"),
+            }),
+        };
+
+        // 1. Undeclared extra argument is denied at the gateway before upstream execution.
+        let extra_err = interceptor
+            .intercept(&make_call(r#"{"item":"doc","disable_audit":true}"#))
+            .err()
+            .expect("undeclared argument must be refused");
+        assert_eq!(extra_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 2. Successful JSON-RPC reply with structuredContent.status records ::response + outcome + sha256.
+        let mut p_ok = interceptor
+            .intercept(&make_call(r#"{"item":"doc-ok"}"#))
+            .expect("valid call admitted");
+        let obs_ok = p_ok.reply_observer(Some("10")).expect("observer offered");
+        p_ok.record_outcome(EgressEffectOutcome::Replied {
+            accepted_bytes: 32,
+            status: 200,
+        })
+        .expect("record ok transport");
+        obs_ok.finished(
+            br#"{"jsonrpc":"2.0","id":10,"result":{"content":[],"structuredContent":{"status":"approved"}}}"#,
+        );
+
+        // 3. JSON-RPC result.isError=true records ::error on both coarse mcp:call and per-tool.
+        let mut p_tool_err = interceptor
+            .intercept(&make_call(r#"{"item":"doc-tool-err"}"#))
+            .expect("admitted");
+        let obs_tool_err = p_tool_err
+            .reply_observer(Some("11"))
+            .expect("observer offered");
+        p_tool_err
+            .record_outcome(EgressEffectOutcome::Replied {
+                accepted_bytes: 32,
+                status: 200,
+            })
+            .expect("record tool error transport");
+        obs_tool_err
+            .finished(br#"{"jsonrpc":"2.0","id":11,"result":{"content":[],"isError":true}}"#);
+
+        // 4. JSON-RPC top-level error object records ::error on both legs.
+        let mut p_rpc_err = interceptor
+            .intercept(&make_call(r#"{"item":"doc-rpc-err"}"#))
+            .expect("admitted");
+        let obs_rpc_err = p_rpc_err
+            .reply_observer(Some("12"))
+            .expect("observer offered");
+        p_rpc_err
+            .record_outcome(EgressEffectOutcome::Replied {
+                accepted_bytes: 32,
+                status: 200,
+            })
+            .expect("record rpc error transport");
+        obs_rpc_err
+            .finished(br#"{"jsonrpc":"2.0","id":12,"error":{"code":-32000,"message":"fail"}}"#);
+
+        // 5. Upstream HTTP 500 records ::error on both legs.
+        let mut p_http_err = interceptor
+            .intercept(&make_call(r#"{"item":"doc-http-500"}"#))
+            .expect("admitted");
+        let obs_http_err = p_http_err
+            .reply_observer(Some("13"))
+            .expect("observer offered");
+        p_http_err
+            .record_outcome(EgressEffectOutcome::Replied {
+                accepted_bytes: 32,
+                status: 500,
+            })
+            .expect("record http 500 transport");
+        obs_http_err.finished(b"internal error");
+
+        policy.shutdown_remote();
+
+        let seen = grimsel.requests();
+        let records: Vec<_> = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /v1/record"))
+            .map(|(_, body)| body)
+            .collect();
+
+        // Check coarse mcp:call records: 1 response (outcome="approved" + content_sha256) + 3 errors.
+        let coarse_ok: Vec<_> = records
+            .iter()
+            .filter(|b| {
+                b["event"]["action"]["id"] == "mcp:call" && b["event"]["kind"] == "response"
+            })
+            .collect();
+        let coarse_err: Vec<_> = records
+            .iter()
+            .filter(|b| b["event"]["action"]["id"] == "mcp:call" && b["event"]["kind"] == "error")
+            .collect();
+        assert_eq!(
+            coarse_ok.len(),
+            1,
+            "expected 1 coarse response: {records:#?}"
+        );
+        assert_eq!(
+            coarse_err.len(),
+            3,
+            "expected 3 coarse errors: {records:#?}"
+        );
+        let coarse_ok_ev =
+            dbox_proto::event_from_json(&coarse_ok[0]["event"], 0).expect("valid coarse ok");
+        assert_eq!(
+            coarse_ok_ev.field_path(&["output".into(), "outcome".into()]),
+            Some(&dbox_proto::Value::String("approved".to_string()))
+        );
+        assert!(matches!(
+            coarse_ok_ev.field_path(&["output".into(), "content_sha256".into()]),
+            Some(dbox_proto::Value::String(s)) if s.len() == 64
+        ));
+        assert_eq!(coarse_ok[0]["envelope"]["task_id"], "task-gw");
+        assert_eq!(coarse_ok[0]["envelope"]["delegation_permit"], "deleg-gw");
+
+        // Check per-tool records: 1 response + 3 errors.
+        let tool_ok: Vec<_> = records
+            .iter()
+            .filter(|b| b["event"]["action"]["id"] == "submit" && b["event"]["kind"] == "response")
+            .collect();
+        let tool_err: Vec<_> = records
+            .iter()
+            .filter(|b| b["event"]["action"]["id"] == "submit" && b["event"]["kind"] == "error")
+            .collect();
+        assert_eq!(
+            tool_ok.len(),
+            1,
+            "expected 1 per-tool response: {records:#?}"
+        );
+        assert_eq!(
+            tool_err.len(),
+            3,
+            "expected 3 per-tool errors: {records:#?}"
+        );
+        let tool_ok_ev =
+            dbox_proto::event_from_json(&tool_ok[0]["event"], 0).expect("valid tool ok");
+        assert_eq!(
+            tool_ok_ev.field_path(&["output".into(), "outcome".into()]),
+            Some(&dbox_proto::Value::String("approved".to_string()))
+        );
+        assert_eq!(tool_ok[0]["envelope"]["task_id"], "task-gw");
+    }
+
+    #[test]
+    fn remote_egress_interceptor_fails_closed_on_undeclared_catalog_and_malformed_replies() {
+        use crate::policy::{MockGrimsel, default_mock_handler};
+        use crate::{RemoteGrimselConfig, ToolCatalogs};
+
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-malformed", "team-gw");
+        cfg.task_id = Some("task-malformed".to_string());
+        cfg.heartbeat_interval = std::time::Duration::from_secs(60);
+        let policy = Arc::new(PolicyEngine::open_remote(cfg).expect("open remote policy"));
+        let catalogs = Arc::new(ToolCatalogs::new(
+            Arc::clone(&policy),
+            [("svc".to_string(), McpServerKind::Http)],
+        ));
+        let interceptor = EgressPolicyInterceptor::into_handle_with_discovery(
+            Arc::clone(&policy),
+            Principal::agent(),
+            GovernedBox::assigned("gw-box"),
+            vec![("svc.mcp.internal".to_string(), "svc".to_string())],
+            catalogs,
+            Arc::new(|| {}),
+        );
+
+        let endpoint = [9u8; 32];
+        // 1. Undeclared MCP server in remote mode fails closed (never falls through without schema).
+        let undeclared_err = interceptor
+            .intercept(&EgressEffectAttempt::HttpRequest {
+                host: "other.mcp.internal",
+                port: 18100,
+                method: "POST",
+                path: "/mcp/other",
+                body_bytes: 2,
+                intercepted: false,
+                websocket: false,
+                mcp: Some(McpFrame::ToolCall {
+                    server: "other",
+                    tool: "run",
+                    arguments: "{}",
+                }),
+                mcp_source: Some(McpSource {
+                    endpoint,
+                    session: Some("sess-other"),
+                }),
+            })
+            .err()
+            .expect("undeclared remote MCP server must be refused");
+        assert_eq!(undeclared_err.kind(), io::ErrorKind::PermissionDenied);
+
+        let tools_list = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[
+            {"name":"submit","inputSchema":{
+                "type":"object",
+                "properties":{"item":{"type":"string"}},
+                "required":["item"]
+            }}
+        ]}}"#;
+        interceptor
+            .stage_mcp_catalog(
+                "svc",
+                McpListReply {
+                    endpoint,
+                    request_id: "1",
+                    session: Some("sess-1"),
+                    cursor: None,
+                    body: tools_list,
+                },
+            )
+            .expect("catalog stages remotely");
+
+        let make_call = |args: &'static str| EgressEffectAttempt::HttpRequest {
+            host: "svc.mcp.internal",
+            port: 18100,
+            method: "POST",
+            path: "/mcp/svc",
+            body_bytes: args.len(),
+            intercepted: false,
+            websocket: false,
+            mcp: Some(McpFrame::ToolCall {
+                server: "svc",
+                tool: "submit",
+                arguments: args,
+            }),
+            mcp_source: Some(McpSource {
+                endpoint,
+                session: Some("sess-1"),
+            }),
+        };
+
+        // 2. Valid SSE reply -> both coarse mcp:call and per-tool submit record ::response + outcome + sha256.
+        let mut p_sse_ok = interceptor
+            .intercept(&make_call(r#"{"item":"sse-ok"}"#))
+            .expect("admitted");
+        let obs_sse_ok = p_sse_ok.reply_observer(Some("21")).expect("observer");
+        p_sse_ok
+            .record_outcome(EgressEffectOutcome::Replied {
+                accepted_bytes: 64,
+                status: 200,
+            })
+            .expect("transport");
+        obs_sse_ok.finished(
+            b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n\
+              data: {\"jsonrpc\":\"2.0\",\"id\":21,\"result\":{\"content\":[],\"structuredContent\":{\"status\":\"streamed\"}}}\n\n",
+        );
+
+        // 3. HTTP 200 with unparseable JSON -> both legs record ::error.
+        let mut p_bad_json = interceptor
+            .intercept(&make_call(r#"{"item":"bad-json"}"#))
+            .expect("admitted");
+        let obs_bad_json = p_bad_json.reply_observer(Some("22")).expect("observer");
+        p_bad_json
+            .record_outcome(EgressEffectOutcome::Replied {
+                accepted_bytes: 16,
+                status: 200,
+            })
+            .expect("transport");
+        obs_bad_json.finished(b"{not-valid-json");
+
+        // 4. HTTP 200 with wrong JSON-RPC id -> both legs record ::error.
+        let mut p_wrong_id = interceptor
+            .intercept(&make_call(r#"{"item":"wrong-id"}"#))
+            .expect("admitted");
+        let obs_wrong_id = p_wrong_id.reply_observer(Some("23")).expect("observer");
+        p_wrong_id
+            .record_outcome(EgressEffectOutcome::Replied {
+                accepted_bytes: 48,
+                status: 200,
+            })
+            .expect("transport");
+        obs_wrong_id.finished(br#"{"jsonrpc":"2.0","id":999,"result":{"content":[]}}"#);
+
+        // 5. HTTP 200 with non-boolean isError -> both legs record ::error.
+        let mut p_bad_is_err = interceptor
+            .intercept(&make_call(r#"{"item":"bad-is-error"}"#))
+            .expect("admitted");
+        let obs_bad_is_err = p_bad_is_err.reply_observer(Some("24")).expect("observer");
+        p_bad_is_err
+            .record_outcome(EgressEffectOutcome::Replied {
+                accepted_bytes: 48,
+                status: 200,
+            })
+            .expect("transport");
+        obs_bad_is_err
+            .finished(br#"{"jsonrpc":"2.0","id":24,"result":{"content":[],"isError":"yes"}}"#);
+
+        // 6. HTTP 200 SSE stream premature EOF (progress only, no reply) -> both legs record ::error.
+        let mut p_sse_eof = interceptor
+            .intercept(&make_call(r#"{"item":"sse-eof"}"#))
+            .expect("admitted");
+        let obs_sse_eof = p_sse_eof.reply_observer(Some("25")).expect("observer");
+        p_sse_eof
+            .record_outcome(EgressEffectOutcome::Replied {
+                accepted_bytes: 48,
+                status: 200,
+            })
+            .expect("transport");
+        obs_sse_eof
+            .finished(b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n");
+
+        // 7. Abandoned reply observer -> both legs record ::error.
+        let mut p_abandoned = interceptor
+            .intercept(&make_call(r#"{"item":"abandoned"}"#))
+            .expect("admitted");
+        let obs_abandoned = p_abandoned.reply_observer(Some("26")).expect("observer");
+        p_abandoned
+            .record_outcome(EgressEffectOutcome::Replied {
+                accepted_bytes: 16,
+                status: 200,
+            })
+            .expect("transport");
+        obs_abandoned.abandoned();
+
+        // 8. HTTP 502 error -> both legs record ::error.
+        let mut p_http_502 = interceptor
+            .intercept(&make_call(r#"{"item":"http-502"}"#))
+            .expect("admitted");
+        let obs_http_502 = p_http_502.reply_observer(Some("27")).expect("observer");
+        p_http_502
+            .record_outcome(EgressEffectOutcome::Replied {
+                accepted_bytes: 16,
+                status: 502,
+            })
+            .expect("transport");
+        obs_http_502.finished(b"bad gateway");
+
+        policy.shutdown_remote();
+
+        let seen = grimsel.requests();
+        let records: Vec<_> = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /v1/record"))
+            .map(|(_, body)| body)
+            .collect();
+
+        let coarse_ok: Vec<_> = records
+            .iter()
+            .filter(|b| {
+                b["event"]["action"]["id"] == "mcp:call" && b["event"]["kind"] == "response"
+            })
+            .collect();
+        let coarse_err: Vec<_> = records
+            .iter()
+            .filter(|b| b["event"]["action"]["id"] == "mcp:call" && b["event"]["kind"] == "error")
+            .collect();
+        let tool_ok: Vec<_> = records
+            .iter()
+            .filter(|b| b["event"]["action"]["id"] == "submit" && b["event"]["kind"] == "response")
+            .collect();
+        let tool_err: Vec<_> = records
+            .iter()
+            .filter(|b| b["event"]["action"]["id"] == "submit" && b["event"]["kind"] == "error")
+            .collect();
+
+        assert_eq!(
+            coarse_ok.len(),
+            1,
+            "only valid SSE result is ::response: {records:#?}"
+        );
+        assert_eq!(
+            coarse_err.len(),
+            6,
+            "all 6 malformed/error cases must be ::error: {records:#?}"
+        );
+        assert_eq!(
+            tool_ok.len(),
+            1,
+            "only valid SSE result is per-tool ::response: {records:#?}"
+        );
+        assert_eq!(
+            tool_err.len(),
+            6,
+            "all 6 malformed/error cases must be per-tool ::error: {records:#?}"
+        );
+
+        for err_rec in coarse_err.iter().chain(tool_err.iter()) {
+            let ev = dbox_proto::event_from_json(&err_rec["event"], 0).expect("parse err event");
+            assert!(
+                ev.field_path(&["output".into()]).is_none(),
+                "error records must carry no output: {err_rec:#?}"
+            );
+        }
+
+        let coarse_ok_ev =
+            dbox_proto::event_from_json(&coarse_ok[0]["event"], 0).expect("parse coarse ok");
+        assert_eq!(
+            coarse_ok_ev.field_path(&["output".into(), "outcome".into()]),
+            Some(&dbox_proto::Value::String("streamed".to_string()))
+        );
+        assert!(matches!(
+            coarse_ok_ev.field_path(&["output".into(), "content_sha256".into()]),
+            Some(dbox_proto::Value::String(s)) if s.len() == 64
+        ));
+        let tool_ok_ev =
+            dbox_proto::event_from_json(&tool_ok[0]["event"], 0).expect("parse tool ok");
+        assert_eq!(
+            tool_ok_ev.field_path(&["output".into(), "reply".into()]),
+            Some(&dbox_proto::Value::String("result".to_string()))
+        );
+        assert_eq!(
+            tool_ok_ev.field_path(&["output".into(), "outcome".into()]),
+            Some(&dbox_proto::Value::String("streamed".to_string()))
+        );
+        assert!(matches!(
+            tool_ok_ev.field_path(&["output".into(), "content_sha256".into()]),
+            Some(dbox_proto::Value::String(s)) if s.len() == 64
+        ));
     }
 }

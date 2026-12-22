@@ -148,8 +148,8 @@ impl ResolvedInputs {
         ty
     }
 
-    fn conform_value(&self, value: &Value, ty: &Value) -> Result<Value, PolicyError> {
-        let ty = self.resolve(ty);
+    fn conform_value(&self, value: &Value, raw_ty: &Value) -> Result<Value, PolicyError> {
+        let ty = self.resolve(raw_ty);
         if let Some(members) = union_members(ty) {
             return self.union_value(value, members).ok_or_else(|| {
                 PolicyError::Schema(format!(
@@ -158,14 +158,25 @@ impl ResolvedInputs {
                 ))
             });
         }
+        let open = is_open_record(raw_ty) || is_open_record(ty);
+        let untyped_array = is_untyped_array(raw_ty) || is_untyped_array(ty);
+        let lowered_number = is_lowered_number(raw_ty) || is_lowered_number(ty);
         match (ty.get("type").and_then(Value::as_str), value) {
             (Some("Record"), Value::Object(fields)) => {
                 let attributes = ty.get("attributes").and_then(Value::as_object);
+                if !open {
+                    for name in fields.keys() {
+                        if !attributes.is_some_and(|attributes| attributes.contains_key(name)) {
+                            return Err(PolicyError::Schema(format!(
+                                "invalid MCP tool arguments: undeclared argument {name:?}"
+                            )));
+                        }
+                    }
+                }
                 fields
                     .iter()
                     .filter(|(name, _)| {
-                        !is_open_record(ty)
-                            || attributes.is_some_and(|attributes| attributes.contains_key(*name))
+                        !open || attributes.is_some_and(|attributes| attributes.contains_key(*name))
                     })
                     .map(|(name, field)| {
                         let field = match attributes.and_then(|attributes| attributes.get(name)) {
@@ -177,7 +188,25 @@ impl ResolvedInputs {
                     .collect::<Result<Map<_, _>, _>>()
                     .map(Value::Object)
             }
+            (Some("Record"), _) => Err(PolicyError::Schema(format!(
+                "invalid MCP tool arguments: expected object, got {}",
+                shown(value)
+            ))),
+            (Some("Set"), Value::Array(items)) if untyped_array => {
+                Ok(Value::Array(project_untyped_array(items)))
+            }
             (Some("Set"), Value::Array(items)) => match ty.get("element") {
+                Some(element)
+                    if lowered_number
+                        && self.resolve(element).get("type").and_then(Value::as_str)
+                            == Some("Long") =>
+                {
+                    items
+                        .iter()
+                        .map(conform_lowered_number)
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(Value::Array)
+                }
                 Some(element) => items
                     .iter()
                     .map(|item| self.conform_value(item, element))
@@ -185,6 +214,16 @@ impl ResolvedInputs {
                     .map(Value::Array),
                 None => Ok(value.clone()),
             },
+            (Some("Set"), _) => Err(PolicyError::Schema(format!(
+                "invalid MCP tool arguments: expected array, got {}",
+                shown(value)
+            ))),
+            (Some("Long"), _) if lowered_number => conform_lowered_number(value),
+            (Some("Long"), Value::Number(number)) if number.is_i64() => Ok(value.clone()),
+            (Some("Long"), _) => Err(PolicyError::Schema(format!(
+                "invalid MCP tool arguments: expected integer, got {}",
+                shown(value)
+            ))),
             (_, Value::String(text)) if let Some(name) = extension_name(ty) => {
                 extension_value(name, text).ok_or_else(|| {
                     PolicyError::Schema(format!(
@@ -197,21 +236,43 @@ impl ResolvedInputs {
         }
     }
 
-    fn member_value(&self, value: &Value, ty: &Value) -> Option<Value> {
-        let ty = self.resolve(ty);
+    fn member_value(&self, value: &Value, raw_ty: &Value) -> Option<Value> {
+        let ty = self.resolve(raw_ty);
         if let Some(members) = union_members(ty) {
             return self.union_value(value, members);
         }
+        let open = is_open_record(raw_ty) || is_open_record(ty);
+        let untyped_array = is_untyped_array(raw_ty) || is_untyped_array(ty);
+        let lowered_number = is_lowered_number(raw_ty) || is_lowered_number(ty);
         match (ty.get("type").and_then(Value::as_str)?, value) {
             ("String", Value::String(_)) | ("Bool" | "Boolean", Value::Bool(_)) => {
                 Some(value.clone())
+            }
+            ("Long", Value::Number(number)) if lowered_number => {
+                lowered_number_to_i64(number).map(Value::from)
             }
             ("Long", Value::Number(number)) if number.is_i64() => Some(value.clone()),
             (_, Value::String(text)) if let Some(name) = extension_name(ty) => {
                 extension_value(name, text)
             }
+            ("Set", Value::Array(items)) if untyped_array => {
+                Some(Value::Array(project_untyped_array(items)))
+            }
             ("Set", Value::Array(items)) => {
                 let element = ty.get("element")?;
+                if lowered_number
+                    && self.resolve(element).get("type").and_then(Value::as_str) == Some("Long")
+                {
+                    return items
+                        .iter()
+                        .map(|item| {
+                            item.as_number()
+                                .and_then(lowered_number_to_i64)
+                                .map(Value::from)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .map(Value::Array);
+                }
                 items
                     .iter()
                     .map(|item| self.member_value(item, element))
@@ -231,7 +292,7 @@ impl ResolvedInputs {
                 }
                 fields
                     .iter()
-                    .filter(|(name, _)| !is_open_record(ty) || attributes.contains_key(*name))
+                    .filter(|(name, _)| !open || attributes.contains_key(*name))
                     .map(|(name, field)| {
                         self.member_value(field, attributes.get(name)?)
                             .map(|field| (name.clone(), field))
@@ -245,11 +306,13 @@ impl ResolvedInputs {
 
     /// `value` as `ty` with every undeclared record field dropped, or `None` when a declared field
     /// is missing or a value does not have its declared type.
-    fn project(&self, value: &Value, ty: &Value) -> Option<Value> {
-        let ty = self.resolve(ty);
+    fn project(&self, value: &Value, raw_ty: &Value) -> Option<Value> {
+        let ty = self.resolve(raw_ty);
         if let Some(members) = union_members(ty) {
             return self.union_value(value, members);
         }
+        let untyped_array = is_untyped_array(raw_ty) || is_untyped_array(ty);
+        let lowered_number = is_lowered_number(raw_ty) || is_lowered_number(ty);
         match (ty.get("type").and_then(Value::as_str)?, value) {
             ("Record", Value::Object(fields)) => {
                 let empty = Map::new();
@@ -277,21 +340,41 @@ impl ResolvedInputs {
                 }
                 Some(Value::Object(projected))
             }
+            ("Set", Value::Array(items)) if untyped_array => {
+                Some(Value::Array(project_untyped_array(items)))
+            }
             ("Set", Value::Array(items)) => {
                 let element = ty.get("element")?;
+                if lowered_number
+                    && self.resolve(element).get("type").and_then(Value::as_str) == Some("Long")
+                {
+                    return items
+                        .iter()
+                        .map(|item| {
+                            item.as_number()
+                                .and_then(lowered_number_to_i64)
+                                .map(Value::from)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .map(Value::Array);
+                }
                 items
                     .iter()
                     .map(|item| self.project(item, element))
                     .collect::<Option<Vec<_>>>()
                     .map(Value::Array)
             }
-            _ => self.member_value(value, ty),
+            _ => self.member_value(value, raw_ty),
         }
     }
 
     /// Match a union member through array wrappers before projecting its record fields.
-    fn union_member_value(&self, value: &Value, member: &Value) -> Option<Value> {
-        let member = self.resolve(member);
+    fn union_member_value(&self, value: &Value, raw_member: &Value) -> Option<Value> {
+        let member = self.resolve(raw_member);
+        let untyped_array = is_untyped_array(raw_member) || is_untyped_array(member);
+        if untyped_array && let Value::Array(items) = value {
+            return Some(Value::Array(project_untyped_array(items)));
+        }
         if member.get("type").and_then(Value::as_str) == Some("Set")
             && let Value::Array(items) = value
         {
@@ -304,7 +387,7 @@ impl ResolvedInputs {
         }
         // Extra fields cannot select a named object alternative on their own.
         // Empty objects and alternatives with no declared fields still match.
-        if is_open_record(member)
+        if (is_open_record(raw_member) || is_open_record(member))
             && let (Some(fields), Some(attributes)) = (
                 value.as_object(),
                 member.get("attributes").and_then(Value::as_object),
@@ -315,7 +398,7 @@ impl ResolvedInputs {
         {
             return None;
         }
-        self.member_value(value, member)
+        self.member_value(value, raw_member)
     }
 
     fn union_value(&self, value: &Value, members: Vec<(&String, &Value)>) -> Option<Value> {
@@ -330,12 +413,76 @@ impl ResolvedInputs {
     }
 }
 
-/// Whether the generated schema marks this record's undeclared input fields as opaque.
-fn is_open_record(ty: &Value) -> bool {
+/// Whether the generated schema carries `annotation = "true"` on `ty`.
+fn has_annotation(ty: &Value, annotation: &str) -> bool {
     ty.get("annotations")
-        .and_then(|annotations| annotations.get(crate::mcp_schema::OPEN_RECORD_ANNOTATION))
+        .and_then(|annotations| annotations.get(annotation))
         .and_then(Value::as_str)
         == Some("true")
+}
+
+/// Whether the generated schema marks this record's undeclared input fields as opaque.
+fn is_open_record(ty: &Value) -> bool {
+    has_annotation(ty, crate::mcp_schema::OPEN_RECORD_ANNOTATION)
+}
+
+/// Whether the generated schema marks this `Set<String>` as lowered from an untyped JSON array.
+fn is_untyped_array(ty: &Value) -> bool {
+    has_annotation(ty, crate::mcp_schema::UNTYPED_ARRAY_ANNOTATION)
+}
+
+/// Whether the generated schema marks this `Long` (or `Set<Long>`) as lowered from a JSON `number`.
+fn is_lowered_number(ty: &Value) -> bool {
+    has_annotation(ty, crate::mcp_schema::LOWERED_NUMBER_ANNOTATION)
+}
+
+/// Normalize every element of an untyped JSON array into a Cedar `String` for policy evaluation.
+fn project_untyped_array(items: &[Value]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| match item {
+            Value::String(text) => Value::String(text.clone()),
+            other => Value::String(other.to_string()),
+        })
+        .collect()
+}
+
+/// Project a finite JSON number within `i64` bounds to `i64` by truncating toward zero.
+fn lowered_number_to_i64(number: &serde_json::Number) -> Option<i64> {
+    if let Some(int) = number.as_i64() {
+        return Some(int);
+    }
+    if number.is_u64() {
+        return None;
+    }
+    let float = number.as_f64()?;
+    if !float.is_finite() {
+        return None;
+    }
+    let truncated = float.trunc();
+    const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0; // -2^63 (exact in IEEE-754)
+    const MAX_EXCL_I64_F64: f64 = 9_223_372_036_854_775_808.0; // 2^63 (exact in IEEE-754)
+    if !(MIN_I64_F64..MAX_EXCL_I64_F64).contains(&truncated) {
+        return None;
+    }
+    Some(truncated as i64)
+}
+
+fn conform_lowered_number(value: &Value) -> Result<Value, PolicyError> {
+    let Some(number) = value.as_number() else {
+        return Err(PolicyError::Schema(format!(
+            "invalid MCP tool arguments: expected number, got {}",
+            shown(value)
+        )));
+    };
+    lowered_number_to_i64(number)
+        .map(Value::from)
+        .ok_or_else(|| {
+            PolicyError::Schema(format!(
+                "invalid MCP tool arguments: number {} is out of i64 range",
+                shown(value)
+            ))
+        })
 }
 
 /// The members of a `typeChoice` record in declaration order, or `None` for any other record.

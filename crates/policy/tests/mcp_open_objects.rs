@@ -94,8 +94,8 @@ fn free_form_objects_and_permitted_extra_fields_pass_the_tool_gate() {
         json!({"type": "object", "additionalProperties": {}}),
         json!({"type": "object", "additionalProperties": {"type": "string"}}),
         json!({"type": "object", "additionalProperties": true}),
-        json!({"type": "object"}),
-        json!({"type": "object", "properties": {"t": {"type": "string"}}}),
+        json!({"type": "object", "properties": {"t": {"type": "string"}},
+               "additionalProperties": true}),
         json!({"type": "object", "properties": {"t": {"type": "string"}},
                "additionalProperties": {}}),
     ] {
@@ -180,9 +180,31 @@ fn declared_fields_and_object_presence_still_enforce_forbids() {
 }
 
 #[test]
+fn objects_without_explicit_additional_properties_reject_undeclared_fields() {
+    for input in [
+        json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        json!({"type": "object"}),
+    ] {
+        let (_directory, authority) = engine(input.clone(), "");
+        let decision = call(&authority, json!({"undeclared_key": "injected"}));
+        assert!(
+            matches!(
+                decision,
+                Decision::Deny {
+                    reason: DenyReason::InternalFault,
+                    ..
+                }
+            ),
+            "undeclared extra key must be refused when additionalProperties is omitted ({input}): {decision:?}"
+        );
+    }
+}
+
+#[test]
 fn an_undeclared_field_is_not_checked_as_an_alias_of_a_declared_field() {
     let (_directory, authority) = engine(
-        json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        json!({"type": "object", "properties": {"path": {"type": "string"}},
+               "additionalProperties": true}),
         r#"forbid(principal, action == desk::Action::"ticket", resource)
            when { context.input has path && context.input.path like "/etc/*" };"#,
     );
@@ -254,7 +276,7 @@ fn closed_objects_and_invalid_declared_fields_remain_refused() {
 #[test]
 fn open_records_inside_arrays_unions_and_references_preserve_their_fields() {
     let (_directory, authority) = engine(
-        json!({"type": "object",
+        json!({"type": "object", "additionalProperties": true,
         "$defs": {"Filter": {"type": "object", "properties": {"path": {"type": "string"}},
                              "required": ["path"], "additionalProperties": {}}},
         "properties": {
@@ -299,7 +321,7 @@ fn openness_metadata_preserves_real_argument_names_and_wrapped_schemas() {
         "additionalProperties": {"type": "object", "properties": {
             "label-value": {"type": "string"}
         }, "additionalProperties": {}}
-    }, "required": ["boxOpenRecord", "boxOpenRecord_"]});
+    }, "required": ["boxOpenRecord", "boxOpenRecord_"], "additionalProperties": true});
     for schema in [fields.clone(), json!({"json": fields})] {
         let (_directory, authority) = engine(
             schema,
@@ -386,12 +408,12 @@ fn open_union_members_do_not_match_only_by_dropping_every_field() {
         let alternatives = json!({keyword: [
             {"$ref": "#/$defs/Read"},
             {"type": "object", "properties": {"write": {"type": "string"}},
-             "required": ["write"]}
+             "required": ["write"], "additionalProperties": true}
         ]});
         let (directory, authority) = engine(
             json!({"type": "object",
             "$defs": {"Read": {"type": "object",
-                "properties": {"read": {"type": "string"}}}},
+                "properties": {"read": {"type": "string"}}, "additionalProperties": true}},
             "properties": {
                 "op": alternatives,
                 "ops": {"type": "array", "items": alternatives}
@@ -491,9 +513,10 @@ fn array_union_members_do_not_match_by_dropping_their_elements_fields() {
             let (_directory, authority) = engine(
                 json!({"type": "object", "properties": {"op": {keyword: [
                     array_schema(json!({"type": "object",
-                        "properties": {"read": {"type": "string"}}})),
+                        "properties": {"read": {"type": "string"}}, "additionalProperties": true})),
                     array_schema(json!({"type": "object",
-                        "properties": {"write": {"type": "string"}}, "required": ["write"]}))
+                        "properties": {"write": {"type": "string"}}, "required": ["write"],
+                        "additionalProperties": true}))
                 ]}}, "required": ["op"]}),
                 r#"forbid(principal, action == desk::Action::"ticket", resource)
                    when { context.input.op has typeChoice0
@@ -543,10 +566,12 @@ fn open_union_members_keep_empty_free_form_and_nested_objects() {
 
     let (directory, authority) = engine(
         json!({"type": "object", "properties": {"op": {"anyOf": [
-            {"type": "object", "properties": {"read": {"type": "string"}}},
+            {"type": "object", "properties": {"read": {"type": "string"}},
+             "additionalProperties": true},
             {"type": "object", "additionalProperties": {}},
             {"type": "object", "properties": {"filter": {
-                "type": "object", "properties": {"path": {"type": "string"}}
+                "type": "object", "properties": {"path": {"type": "string"}},
+                "additionalProperties": true
             }}, "required": ["filter"]}
         ]}}, "required": ["op"]}),
         r#"forbid(principal, action == desk::Action::"ticket", resource)
@@ -865,5 +890,173 @@ fn unsupported_root_unions_are_omitted_instead_of_erasing_their_arguments() {
                 assert!(!schema.contains(r#"action "ticket""#), "{schema}");
             }
         }
+    }
+}
+
+#[test]
+fn non_root_free_form_objects_allow_dynamic_keys_while_enforcing_object_type_and_closed_root() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "meta": {"type": "object"},
+            "empty_props": {"type": "object", "properties": {}},
+            "closed_meta": {"type": "object", "additionalProperties": false}
+        },
+        "required": ["name"]
+    });
+    let tools = json!({"result": {"tools": [{"name": "ticket", "inputSchema": schema.clone()}]}});
+    let generated = generate_mcp_schema("desk", &tools.to_string()).expect("schema generates");
+    assert!(
+        generated.contains(r#"@box_open_record("true")"#),
+        "non-root free-form object must carry @box_open_record: {generated}"
+    );
+
+    let (_directory, authority) = engine(schema, "");
+    assert!(
+        call(
+            &authority,
+            json!({
+                "name": "ok",
+                "meta": {"k1": "v1", "nested": [1, true, 2.5]},
+                "empty_props": {"dynamic": "value"},
+                "closed_meta": {}
+            })
+        )
+        .is_allow()
+    );
+    for invalid in [
+        json!({"name": "ok", "meta": "not-an-object"}),
+        json!({"name": "ok", "meta": 42}),
+        json!({"name": "ok", "meta": [1, 2]}),
+        json!({"name": "ok", "closed_meta": {"extra": "denied"}}),
+        json!({"name": "ok", "undeclared_top": "denied"}),
+    ] {
+        let decision = call(&authority, invalid.clone());
+        assert!(
+            matches!(
+                decision,
+                Decision::Deny {
+                    reason: DenyReason::InternalFault,
+                    ..
+                }
+            ),
+            "invalid call must be refused ({invalid}): {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn untyped_arrays_lower_to_annotated_string_sets_without_unknown_entity() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "tags": {"type": "array", "items": {}},
+            "extras": {"type": "array"}
+        },
+        "required": ["tags"]
+    });
+    let tools = json!({"result": {"tools": [{"name": "ticket", "inputSchema": schema.clone()}]}});
+    let generated = generate_mcp_schema("desk", &tools.to_string()).expect("schema generates");
+    assert!(
+        generated.contains(r#"@box_untyped_array("true")"#),
+        "untyped array must carry @box_untyped_array: {generated}"
+    );
+    assert!(
+        !generated.contains("entity Unknown"),
+        "untyped array must not generate entity Unknown: {generated}"
+    );
+
+    let (_directory, authority) = engine(
+        schema,
+        r#"forbid(principal, action == desk::Action::"ticket", resource)
+           when { context.input.tags.contains("blocked") };"#,
+    );
+    for allowed in [
+        json!({"tags": []}),
+        json!({"tags": ["alpha", "beta"]}),
+        json!({"tags": ["alpha", 42, true, {"k": 1}], "extras": [1, "x", false]}),
+    ] {
+        let decision = call(&authority, allowed.clone());
+        assert!(decision.is_allow(), "{allowed}: {decision:?}");
+    }
+    assert!(matches!(
+        call(&authority, json!({"tags": ["ok", "blocked"]})),
+        Decision::Deny {
+            reason: DenyReason::Forbidden,
+            ..
+        }
+    ));
+    assert!(matches!(
+        call(&authority, json!({"tags": "not-an-array"})),
+        Decision::Deny {
+            reason: DenyReason::InternalFault,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn lowered_json_numbers_accept_finite_floats_truncate_for_cedar_and_reject_invalid() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "rate": {"type": "number"},
+            "count": {"type": "integer"},
+            "scores": {"type": "array", "items": {"type": "number"}}
+        },
+        "required": ["rate"]
+    });
+    let tools = json!({"result": {"tools": [{"name": "ticket", "inputSchema": schema.clone()}]}});
+    let generated = generate_mcp_schema("desk", &tools.to_string()).expect("schema generates");
+    assert!(
+        generated.contains(r#"@box_lowered_number("true")"#),
+        "lowered JSON number must carry @box_lowered_number: {generated}"
+    );
+
+    let (_directory, authority) = engine(
+        schema,
+        r#"forbid(principal, action == desk::Action::"ticket", resource)
+           when { context.input.rate >= 100 };"#,
+    );
+    for allowed in [
+        json!({"rate": 0.08, "count": 2, "scores": [1.5, -2.9, 0]}),
+        json!({"rate": 99.9}),
+        json!({"rate": -150.9}),
+        json!({"rate": 42}),
+    ] {
+        let decision = call(&authority, allowed.clone());
+        assert!(decision.is_allow(), "{allowed}: {decision:?}");
+    }
+    assert!(
+        matches!(
+            call(&authority, json!({"rate": 150.5})),
+            Decision::Deny {
+                reason: DenyReason::Forbidden,
+                ..
+            }
+        ),
+        "150.5 truncates toward zero to 150 and must trip rate >= 100"
+    );
+    for invalid in [
+        json!({"rate": true}),
+        json!({"rate": "0.08"}),
+        json!({"rate": 1e20}),
+        json!({"rate": -1e20}),
+        json!({"rate": 9_223_372_036_854_775_808_u64}),
+        json!({"rate": 1.0, "count": 1.5}),
+        json!({"rate": 1.0, "scores": [1.5, true]}),
+    ] {
+        let decision = call(&authority, invalid.clone());
+        assert!(
+            matches!(
+                decision,
+                Decision::Deny {
+                    reason: DenyReason::InternalFault,
+                    ..
+                }
+            ),
+            "invalid numeric argument must be refused ({invalid}): {decision:?}"
+        );
     }
 }

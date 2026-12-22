@@ -309,6 +309,14 @@ type McpCallInput = {
   uri?: String
 };
 
+// The reply metadata on the `output` of an `mcp:call` response event. `outcome` carries
+// the structured status string when the tool reply provides one, or `"ok"` otherwise.
+// `content_sha256` carries the lowercase hex SHA-256 digest of the response content.
+type McpCallOutput = {
+  outcome?: String,
+  content_sha256?: String
+};
+
 // One action with a typed context, for EVERY MCP method, NOT one generated action per
 // tool: a generated group action is never raised, so a temporal rule against it counts
 // nothing — a fail-open (groups removed by commit `cbd983e`). The
@@ -321,7 +329,7 @@ type McpCallInput = {
 action "mcp:call" appliesTo {
   principal: Agent,
   resource: Resource,
-  context: { input: McpCallInput }
+  context: { input: McpCallInput, output?: McpCallOutput }
 };
 
 // ── Per-tool typed actions ──────────────────────────────────────────────────

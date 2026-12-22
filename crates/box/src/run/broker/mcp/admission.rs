@@ -950,6 +950,9 @@ mod tests {
                         tool: Some("SearchIssues"),
                         prompt: None,
                         uri: None,
+                        is_error: false,
+                        outcome: None,
+                        content_sha256: None,
                     },
                 )
                 .expect("record the response leg");
