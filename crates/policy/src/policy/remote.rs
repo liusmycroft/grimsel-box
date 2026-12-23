@@ -836,6 +836,7 @@ impl RemoteAuthority {
         structured: Option<&serde_json::Value>,
         outcome: Option<&str>,
         content_sha256: Option<&str>,
+        scope: Option<&str>,
     ) -> Result<(), PolicyError> {
         let crate::outcome::PendingToolResponseData {
             request_id,
@@ -873,6 +874,9 @@ impl RemoteAuthority {
                         attr::CONTENT_SHA256.to_string(),
                         Value::String(sha.to_string()),
                     );
+                }
+                if let Some(scope) = scope {
+                    fields.insert(attr::SCOPE.to_string(), Value::String(scope.to_string()));
                 }
                 if let Some(structured) = structured
                     && let Some(projected) = identity
@@ -1474,6 +1478,7 @@ impl RemoteAuthority {
                 is_error,
                 outcome,
                 content_sha256,
+                scope,
             } => {
                 let mut inputs = vec![
                     (attr::SERVER, Value::String((*server).to_string())),
@@ -1497,6 +1502,9 @@ impl RemoteAuthority {
                             attr::CONTENT_SHA256,
                             Value::String((*content_sha256).to_string()),
                         ));
+                    }
+                    if let Some(scope) = scope {
+                        out.push((attr::SCOPE, Value::String((*scope).to_string())));
                     }
                     (KIND_RESPONSE, (!out.is_empty()).then_some(out))
                 };
@@ -3546,12 +3554,18 @@ pub(crate) mod tests {
             &serde_json::json!({"account": "acct-1", "amount": 50}),
         );
         assert!(ok_decision.is_allow());
+        let explicit_sha_upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
         let ok_reply = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
             "result": {
                 "content": [{"type": "text", "text": "done"}],
-                "structuredContent": {"status": "settled", "receipt": "rcpt-9"}
+                "structuredContent": {
+                    "status": "settled",
+                    "receipt": "rcpt-9",
+                    "scope": "  acct-1:transfer  ",
+                    "content_sha256": explicit_sha_upper
+                }
             }
         });
         engine
@@ -3591,9 +3605,13 @@ pub(crate) mod tests {
                 arguments: None,
             },
         );
-        let (expected_outcome, expected_sha) = McpReply::extract_output(&ok_reply);
-        assert_eq!(expected_outcome, "settled");
-        assert_eq!(expected_sha.len(), 64);
+        let extracted = McpReply::extract_output(&ok_reply);
+        assert_eq!(extracted.outcome, "settled");
+        assert_eq!(
+            extracted.content_sha256,
+            explicit_sha_upper.to_ascii_lowercase()
+        );
+        assert_eq!(extracted.scope.as_deref(), Some("acct-1:transfer"));
         engine
             .record(
                 &governed,
@@ -3606,8 +3624,9 @@ pub(crate) mod tests {
                     prompt: None,
                     uri: None,
                     is_error: false,
-                    outcome: Some(&expected_outcome),
-                    content_sha256: Some(&expected_sha),
+                    outcome: Some(&extracted.outcome),
+                    content_sha256: Some(&extracted.content_sha256),
+                    scope: extracted.scope.as_deref(),
                 },
             )
             .expect("record coarse mcp ok");
@@ -3638,6 +3657,7 @@ pub(crate) mod tests {
                     is_error: true,
                     outcome: None,
                     content_sha256: None,
+                    scope: None,
                 },
             )
             .expect("record coarse mcp error");
@@ -3698,7 +3718,11 @@ pub(crate) mod tests {
         );
         assert_eq!(
             per_tool_ok_ev.field_path(&["output".into(), "content_sha256".into()]),
-            Some(&Value::String(expected_sha.clone()))
+            Some(&Value::String(extracted.content_sha256.clone()))
+        );
+        assert_eq!(
+            per_tool_ok_ev.field_path(&["output".into(), "scope".into()]),
+            Some(&Value::String("acct-1:transfer".to_string()))
         );
         assert_eq!(
             per_tool_ok_ev.field_path(&["output".into(), "structured".into(), "receipt".into()]),
@@ -3738,7 +3762,11 @@ pub(crate) mod tests {
         );
         assert_eq!(
             coarse_ok_ev.field_path(&["output".into(), "content_sha256".into()]),
-            Some(&Value::String(expected_sha))
+            Some(&Value::String(extracted.content_sha256))
+        );
+        assert_eq!(
+            coarse_ok_ev.field_path(&["output".into(), "scope".into()]),
+            Some(&Value::String("acct-1:transfer".to_string()))
         );
         assert_eq!(coarse_ok_rec.1["envelope"]["task_id"], "task-101");
 
@@ -3802,6 +3830,7 @@ pub(crate) mod tests {
                             is_error: false,
                             outcome: Some("ok"),
                             content_sha256: None,
+                            scope: None,
                         },
                     )
                     .expect("record mcp");

@@ -312,9 +312,11 @@ type McpCallInput = {
 // The reply metadata on the `output` of an `mcp:call` response event. `outcome` carries
 // the structured status string when the tool reply provides one, or `"ok"` otherwise.
 // `content_sha256` carries the lowercase hex SHA-256 digest of the response content.
+// `scope` carries an optional non-empty scope string reported by the response.
 type McpCallOutput = {
   outcome?: String,
-  content_sha256?: String
+  content_sha256?: String,
+  scope?: String
 };
 
 // One action with a typed context, for EVERY MCP method, NOT one generated action per

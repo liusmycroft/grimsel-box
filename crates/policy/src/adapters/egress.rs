@@ -664,8 +664,9 @@ impl ToolLeg {
                         prompt: coarse.identity.prompt.as_deref(),
                         uri: coarse.identity.uri.as_deref(),
                         is_error,
-                        outcome: metadata.as_ref().map(|(o, _)| o.as_str()),
-                        content_sha256: metadata.as_ref().map(|(_, h)| h.as_str()),
+                        outcome: metadata.as_ref().map(|meta| meta.outcome.as_str()),
+                        content_sha256: metadata.as_ref().map(|meta| meta.content_sha256.as_str()),
+                        scope: metadata.as_ref().and_then(|meta| meta.scope.as_deref()),
                     },
                 );
                 let ok = matches!(res, Ok(()) | Err(PolicyError::OutcomeKept(_)));
@@ -1006,6 +1007,7 @@ impl LocalPolicyEffectPermit {
                                     is_error,
                                     outcome: None,
                                     content_sha256: None,
+                                    scope: None,
                                 },
                             );
                             // A kept coarse event appends later, and the tool's leg queues behind it.
@@ -4300,7 +4302,9 @@ mod tests {
             .expect("undeclared argument must be refused");
         assert_eq!(extra_err.kind(), io::ErrorKind::PermissionDenied);
 
-        // 2. Successful JSON-RPC reply with structuredContent.status records ::response + outcome + sha256.
+        // 2. Successful JSON-RPC reply with structuredContent.{status,scope,content_sha256}
+        // records ::response with outcome, lowercased sha256, and trimmed scope on both legs.
+        let explicit_sha_upper = "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210";
         let mut p_ok = interceptor
             .intercept(&make_call(r#"{"item":"doc-ok"}"#))
             .expect("valid call admitted");
@@ -4311,7 +4315,10 @@ mod tests {
         })
         .expect("record ok transport");
         obs_ok.finished(
-            br#"{"jsonrpc":"2.0","id":10,"result":{"content":[],"structuredContent":{"status":"approved"}}}"#,
+            format!(
+                r#"{{"jsonrpc":"2.0","id":10,"result":{{"content":[],"structuredContent":{{"status":"approved","scope":"  review:doc-ok  ","content_sha256":"{explicit_sha_upper}"}}}}}}"#
+            )
+            .as_bytes(),
         );
 
         // 3. JSON-RPC result.isError=true records ::error on both coarse mcp:call and per-tool.
@@ -4397,10 +4404,16 @@ mod tests {
             coarse_ok_ev.field_path(&["output".into(), "outcome".into()]),
             Some(&dbox_proto::Value::String("approved".to_string()))
         );
-        assert!(matches!(
+        assert_eq!(
             coarse_ok_ev.field_path(&["output".into(), "content_sha256".into()]),
-            Some(dbox_proto::Value::String(s)) if s.len() == 64
-        ));
+            Some(&dbox_proto::Value::String(
+                explicit_sha_upper.to_ascii_lowercase()
+            ))
+        );
+        assert_eq!(
+            coarse_ok_ev.field_path(&["output".into(), "scope".into()]),
+            Some(&dbox_proto::Value::String("review:doc-ok".to_string()))
+        );
         assert_eq!(coarse_ok[0]["envelope"]["task_id"], "task-gw");
         assert_eq!(coarse_ok[0]["envelope"]["delegation_permit"], "deleg-gw");
 
@@ -4428,6 +4441,16 @@ mod tests {
         assert_eq!(
             tool_ok_ev.field_path(&["output".into(), "outcome".into()]),
             Some(&dbox_proto::Value::String("approved".to_string()))
+        );
+        assert_eq!(
+            tool_ok_ev.field_path(&["output".into(), "content_sha256".into()]),
+            Some(&dbox_proto::Value::String(
+                explicit_sha_upper.to_ascii_lowercase()
+            ))
+        );
+        assert_eq!(
+            tool_ok_ev.field_path(&["output".into(), "scope".into()]),
+            Some(&dbox_proto::Value::String("review:doc-ok".to_string()))
         );
         assert_eq!(tool_ok[0]["envelope"]["task_id"], "task-gw");
     }
@@ -4682,6 +4705,12 @@ mod tests {
             coarse_ok_ev.field_path(&["output".into(), "content_sha256".into()]),
             Some(dbox_proto::Value::String(s)) if s.len() == 64
         ));
+        assert!(
+            coarse_ok_ev
+                .field_path(&["output".into(), "scope".into()])
+                .is_none(),
+            "output.scope must be omitted when structuredContent.scope is absent"
+        );
         let tool_ok_ev =
             dbox_proto::event_from_json(&tool_ok[0]["event"], 0).expect("parse tool ok");
         assert_eq!(
@@ -4696,5 +4725,11 @@ mod tests {
             tool_ok_ev.field_path(&["output".into(), "content_sha256".into()]),
             Some(dbox_proto::Value::String(s)) if s.len() == 64
         ));
+        assert!(
+            tool_ok_ev
+                .field_path(&["output".into(), "scope".into()])
+                .is_none(),
+            "per-tool output.scope must be omitted when structuredContent.scope is absent"
+        );
     }
 }

@@ -282,7 +282,11 @@ fn virtual_domain_mcp_routes_through_pathless_backend_with_remote_pdp() {
                                     "id": id,
                                     "result": {
                                         "content": [{"type": "text", "text": "published"}],
-                                        "structuredContent": {"status": "published"}
+                                        "structuredContent": {
+                                            "status": "published",
+                                            "scope": "  release:public  ",
+                                            "content_sha256": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+                                        }
                                     }
                                 })
                                 .to_string(),
@@ -580,6 +584,7 @@ fn virtual_domain_mcp_routes_through_pathless_backend_with_remote_pdp() {
         }),
         "missing PUT /v1/schema/mcp/beta with schema_cedar: {pdp:#?}"
     );
+    let expected_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     assert!(
         pdp.iter().any(|(l, b)| {
             l == "POST /v1/record"
@@ -587,13 +592,12 @@ fn virtual_domain_mcp_routes_through_pathless_backend_with_remote_pdp() {
                 && b["event"]["kind"] == "response"
                 && b["event"]["context"]["input"][1]["server"][1] == "alpha"
                 && b["event"]["context"]["output"][1]["outcome"][1] == "published"
-                && b["event"]["context"]["output"][1]["content_sha256"][1]
-                    .as_str()
-                    .is_some_and(|s| s.len() == 64)
+                && b["event"]["context"]["output"][1]["content_sha256"][1] == expected_sha
+                && b["event"]["context"]["output"][1]["scope"][1] == "release:public"
                 && b["envelope"]["task_id"] == "task-e2e"
                 && b["envelope"]["delegation_permit"] == "deleg-e2e"
         }),
-        "missing alpha mcp:call::response with outcome and sha256: {pdp:#?}"
+        "missing alpha mcp:call::response with outcome, explicit sha256, and scope: {pdp:#?}"
     );
     assert!(
         pdp.iter().any(|(l, b)| {
@@ -601,8 +605,10 @@ fn virtual_domain_mcp_routes_through_pathless_backend_with_remote_pdp() {
                 && b["event"]["action"]["id"] == "publish"
                 && b["event"]["kind"] == "response"
                 && b["event"]["context"]["output"][1]["outcome"][1] == "published"
+                && b["event"]["context"]["output"][1]["content_sha256"][1] == expected_sha
+                && b["event"]["context"]["output"][1]["scope"][1] == "release:public"
         }),
-        "missing alpha publish::response: {pdp:#?}"
+        "missing alpha publish::response with outcome, explicit sha256, and scope: {pdp:#?}"
     );
     assert!(
         pdp.iter().any(|(l, b)| {

@@ -953,6 +953,7 @@ mod tests {
                         is_error: false,
                         outcome: None,
                         content_sha256: None,
+                        scope: None,
                     },
                 )
                 .expect("record the response leg");

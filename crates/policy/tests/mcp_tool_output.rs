@@ -101,6 +101,7 @@ fn call(authority: &PolicyEngine, tool: &str, arguments: Value, reply: &Value) -
                 is_error: false,
                 outcome: None,
                 content_sha256: None,
+                scope: None,
             },
         )
         .expect("the coarse response records");

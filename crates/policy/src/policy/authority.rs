@@ -750,13 +750,20 @@ impl Authority {
         structured: Option<&serde_json::Value>,
         outcome: Option<&str>,
         content_sha256: Option<&str>,
+        scope: Option<&str>,
     ) -> Result<(), PolicyError> {
         let live = self
             .live
             .lock()
             .map_err(|_| PolicyError::Evaluation("policy authority lock poisoned".to_string()))?;
-        live.engine
-            .observe_tool_response(response, reply, structured, outcome, content_sha256)
+        live.engine.observe_tool_response(
+            response,
+            reply,
+            structured,
+            outcome,
+            content_sha256,
+            scope,
+        )
     }
 
     #[cfg(test)]

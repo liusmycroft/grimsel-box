@@ -109,6 +109,7 @@ fn reset(authority: &PolicyEngine, user_name: &str) -> bool {
                 is_error: false,
                 outcome: None,
                 content_sha256: None,
+                scope: None,
             },
         )
         .expect("the coarse response records");

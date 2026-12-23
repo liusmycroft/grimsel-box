@@ -1502,13 +1502,14 @@ const SCHEMA_KEYWORDS: [&str; 6] = [
 
 /// The record fields that the generator and [`declare_reply_output`] add, which no argument
 /// identifier may take.
-const GENERATED_FIELDS: [&str; 6] = [
+const GENERATED_FIELDS: [&str; 7] = [
     "input",
     "output",
     "reply",
     "structured",
     "outcome",
     "content_sha256",
+    "scope",
 ];
 
 /// `tools_list` with each input argument name that is not a Cedar identifier renamed to one, and
@@ -2100,7 +2101,8 @@ fn declare_reply_output(value: &mut serde_json::Value, tools_with_output: &BTree
             let mut output = serde_json::json!({
                 "reply": { "type": "String" },
                 "outcome": { "type": "String", "required": false },
-                "content_sha256": { "type": "String", "required": false }
+                "content_sha256": { "type": "String", "required": false },
+                "scope": { "type": "String", "required": false }
             });
             if let Some(mut structured) = generated.filter(|_| tools_with_output.contains(name)) {
                 structured["required"] = serde_json::Value::Bool(false);
@@ -2781,7 +2783,7 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(
             keys,
-            ["content_sha256", "outcome", "reply", "structured"],
+            ["content_sha256", "outcome", "reply", "scope", "structured"],
             "{namespace:#}"
         );
         assert!(
@@ -2802,6 +2804,7 @@ mod tests {
             "structured",
             "outcome",
             "content_sha256",
+            "scope",
         ] {
             assert!(names.taken.contains(field), "{field} is reserved");
         }

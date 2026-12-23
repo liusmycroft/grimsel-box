@@ -307,6 +307,8 @@ pub(crate) mod attr {
     pub(crate) const OUTCOME: &str = "outcome";
     /// `context.output.content_sha256` — lowercase hex SHA-256 digest of the MCP response content.
     pub(crate) const CONTENT_SHA256: &str = "content_sha256";
+    /// `context.output.scope` — optional scope string carried on an MCP response event.
+    pub(crate) const SCOPE: &str = "scope";
     /// A tool's declared `structuredContent`, on its own `::response`.
     pub(crate) const STRUCTURED: &str = "structured";
     /// `context.input.body_bytes` — HTTP body length (`http:request`).

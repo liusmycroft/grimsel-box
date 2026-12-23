@@ -183,7 +183,21 @@ pub enum Outcome<'a> {
         outcome: Option<&'a str>,
         /// Lowercase hex SHA-256 digest of the response content (`output.content_sha256`).
         content_sha256: Option<&'a str>,
+        /// Optional non-empty scope string on `mcp:call::response` (`output.scope`).
+        scope: Option<&'a str>,
     },
+}
+
+/// Generic output metadata extracted from a successful JSON-RPC MCP reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpReplyOutput {
+    /// Normalized outcome string (`result.structuredContent.status` when non-empty, else `"ok"`).
+    pub outcome: String,
+    /// Lowercase 64-hex SHA-256 digest (`result.structuredContent.content_sha256` when valid
+    /// 64-character hex, otherwise SHA-256 over serialized `result`).
+    pub content_sha256: String,
+    /// Optional non-empty trimmed scope string from `result.structuredContent.scope`.
+    pub scope: Option<String>,
 }
 
 /// The per-tool `::response` an allowed `tools/call` owes, from `refine_tool_call` to `record_tool_response`.
@@ -288,13 +302,16 @@ impl McpReply {
         matches!(self, Self::ToolError | Self::ProtocolError)
     }
 
-    /// Extracts generic `(outcome, content_sha256)` metadata from a successful JSON-RPC MCP reply.
+    /// Extracts generic [`McpReplyOutput`] metadata from a successful JSON-RPC MCP reply.
     ///
     /// `outcome` takes `result.structuredContent.status` when it is a non-empty string, and `"ok"`
-    /// otherwise. `content_sha256` is the lowercase hex SHA-256 digest of the serialized `result`
-    /// object (falling back to the full reply JSON if `result` is absent).
+    /// otherwise. `content_sha256` uses `result.structuredContent.content_sha256` (lowercased) when
+    /// it is a valid 64-character ASCII hexadecimal digest, otherwise computes the lowercase hex
+    /// SHA-256 digest of the serialized `result` object (falling back to the full reply JSON if
+    /// `result` is absent). `scope` takes `result.structuredContent.scope` when it is a non-empty
+    /// string after trimming whitespace.
     #[must_use]
-    pub fn extract_output(reply: &serde_json::Value) -> (String, String) {
+    pub fn extract_output(reply: &serde_json::Value) -> McpReplyOutput {
         extract_mcp_reply_output(reply)
     }
 }
@@ -322,20 +339,121 @@ pub(crate) fn is_malformed_mcp_reply(reply: &serde_json::Value) -> bool {
     )
 }
 
-/// Extracts generic `(outcome, content_sha256)` metadata from a successful JSON-RPC MCP reply.
-///
-/// `outcome` takes `result.structuredContent.status` when it is a non-empty string, and `"ok"`
-/// otherwise. `content_sha256` is the lowercase hex SHA-256 digest of the serialized `result`
-/// object (falling back to the full reply JSON if `result` is absent).
-pub(crate) fn extract_mcp_reply_output(reply: &serde_json::Value) -> (String, String) {
+/// Extracts generic [`McpReplyOutput`] metadata from a successful JSON-RPC MCP reply.
+pub(crate) fn extract_mcp_reply_output(reply: &serde_json::Value) -> McpReplyOutput {
     let outcome = reply
         .pointer("/result/structuredContent/status")
         .and_then(serde_json::Value::as_str)
+        .map(str::trim)
         .filter(|status| !status.is_empty())
         .unwrap_or("ok")
         .to_string();
-    let payload = reply.get("result").unwrap_or(reply);
-    let bytes = serde_json::to_vec(payload).unwrap_or_default();
-    let content_sha256 = dbox_proto::sha256_hex(&bytes);
-    (outcome, content_sha256)
+    let content_sha256 = reply
+        .pointer("/result/structuredContent/content_sha256")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| {
+            let payload = reply.get("result").unwrap_or(reply);
+            let bytes = serde_json::to_vec(payload).unwrap_or_default();
+            dbox_proto::sha256_hex(&bytes)
+        });
+    let scope = reply
+        .pointer("/result/structuredContent/scope")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    McpReplyOutput {
+        outcome,
+        content_sha256,
+        scope,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn extract_output_reads_scope_and_explicit_hex_sha256_with_fallback() {
+        let explicit_upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [],
+                "structuredContent": {
+                    "status": "approved",
+                    "scope": "  release:prod/us-east  ",
+                    "content_sha256": explicit_upper
+                }
+            }
+        });
+        let extracted = McpReply::extract_output(&reply);
+        assert_eq!(extracted.outcome, "approved");
+        assert_eq!(
+            extracted.content_sha256,
+            explicit_upper.to_ascii_lowercase()
+        );
+        assert_eq!(extracted.scope.as_deref(), Some("release:prod/us-east"));
+
+        // Trimmed status normalizes whitespace around a non-empty outcome.
+        let padded_status = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "result": {
+                "content": [],
+                "structuredContent": {
+                    "status": " passed "
+                }
+            }
+        });
+        assert_eq!(McpReply::extract_output(&padded_status).outcome, "passed");
+
+        // Invalid hex or empty/whitespace/non-string status and scope fall back cleanly.
+        for bad_reply in [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "structuredContent": {
+                        "status": "   ",
+                        "scope": "   ",
+                        "content_sha256": "not-64-hex"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "result": {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "structuredContent": {
+                        "scope": 123,
+                        "content_sha256": "g".repeat(64)
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "result": {
+                    "content": [{"type": "text", "text": "ok"}]
+                }
+            }),
+        ] {
+            let expected_fallback = dbox_proto::sha256_hex(
+                &serde_json::to_vec(bad_reply.get("result").unwrap()).unwrap(),
+            );
+            let out = McpReply::extract_output(&bad_reply);
+            assert_eq!(out.outcome, "ok");
+            assert_eq!(out.content_sha256, expected_fallback);
+            assert_eq!(out.scope, None);
+        }
+    }
 }

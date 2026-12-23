@@ -1527,8 +1527,11 @@ fn record_response_leg(
             prompt: call.prompt.as_deref(),
             uri: call.uri.as_deref(),
             is_error,
-            outcome: output_meta.as_ref().map(|(o, _)| o.as_str()),
-            content_sha256: output_meta.as_ref().map(|(_, h)| h.as_str()),
+            outcome: output_meta.as_ref().map(|meta| meta.outcome.as_str()),
+            content_sha256: output_meta
+                .as_ref()
+                .map(|meta| meta.content_sha256.as_str()),
+            scope: output_meta.as_ref().and_then(|meta| meta.scope.as_deref()),
         },
     );
     // A kept coarse event appends later, and the tool's leg queues behind it.

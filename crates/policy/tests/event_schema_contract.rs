@@ -210,13 +210,14 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
         ("resources/read", None, None, Some("file:///workspace/file")),
         ("tools/list", None, None, None),
     ] {
-        for (is_error, outcome, content_sha256) in [
+        for (is_error, outcome, content_sha256, scope) in [
             (
                 false,
                 Some("ok"),
                 Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                Some("catalog:read"),
             ),
-            (true, None, None),
+            (true, None, None, None),
         ] {
             record_operation(
                 &engine,
@@ -237,6 +238,7 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
                     is_error,
                     outcome,
                     content_sha256,
+                    scope,
                 },
                 &mut identifiers,
             );

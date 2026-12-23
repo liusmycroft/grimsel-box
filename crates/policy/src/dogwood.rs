@@ -1116,6 +1116,7 @@ impl DogwoodEngine {
         structured: Option<&serde_json::Value>,
         outcome: Option<&str>,
         content_sha256: Option<&str>,
+        scope: Option<&str>,
     ) -> Result<(), PolicyError> {
         let crate::outcome::PendingToolResponseData {
             request_id,
@@ -1136,6 +1137,9 @@ impl DogwoodEngine {
                     attr::CONTENT_SHA256,
                     Value::String(content_sha256.to_string()),
                 ));
+            }
+            if let Some(scope) = scope {
+                output.push((attr::SCOPE, Value::String(scope.to_string())));
             }
             if let Some(structured) = structured
                 && let Some(projected) = identity
@@ -3559,6 +3563,7 @@ fn output_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
             is_error: false,
             outcome,
             content_sha256,
+            scope,
             ..
         } => {
             let mut fields = Vec::new();
@@ -3570,6 +3575,9 @@ fn output_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
                     attr::CONTENT_SHA256,
                     Value::String((*content_sha256).to_string()),
                 ));
+            }
+            if let Some(scope) = scope {
+                fields.push((attr::SCOPE, Value::String((*scope).to_string())));
             }
             fields
         }
@@ -4525,13 +4533,15 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
                 is_error: false,
                 outcome: None,
                 content_sha256: None,
+                scope: None,
             },
         );
         assert!(
             matches!(coarse, Err(PolicyError::OutcomeKept(_))),
             "a refused coarse outcome is kept, not lost: {coarse:?}"
         );
-        let tool = engine.observe_tool_response(pending, crate::McpReply::Result, None, None, None);
+        let tool =
+            engine.observe_tool_response(pending, crate::McpReply::Result, None, None, None, None);
         assert!(
             matches!(tool, Err(PolicyError::OutcomeKept(_))),
             "the tool leg queues behind it: {tool:?}"

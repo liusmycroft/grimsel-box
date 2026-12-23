@@ -107,6 +107,7 @@ fn call_ending(
                 is_error: false,
                 outcome: None,
                 content_sha256: None,
+                scope: None,
             },
         )
         .expect("the coarse response records");

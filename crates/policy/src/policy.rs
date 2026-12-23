@@ -249,14 +249,25 @@ impl AuthorityBackend {
         structured: Option<&serde_json::Value>,
         outcome: Option<&str>,
         content_sha256: Option<&str>,
+        scope: Option<&str>,
     ) -> Result<(), PolicyError> {
         match self {
-            Self::Local(local) => {
-                local.record_tool_response(response, reply, structured, outcome, content_sha256)
-            }
-            Self::Remote(remote) => {
-                remote.record_tool_response(response, reply, structured, outcome, content_sha256)
-            }
+            Self::Local(local) => local.record_tool_response(
+                response,
+                reply,
+                structured,
+                outcome,
+                content_sha256,
+                scope,
+            ),
+            Self::Remote(remote) => remote.record_tool_response(
+                response,
+                reply,
+                structured,
+                outcome,
+                content_sha256,
+                scope,
+            ),
         }
     }
 
@@ -516,7 +527,7 @@ impl PolicyEngine {
     }
 
     /// Releases a tracked remote in-flight slot that will receive no further outcomes.
-    #[cfg(any(test, feature = "script-adapter", feature = "shell-adapter"))]
+    #[cfg(any(feature = "script-adapter", feature = "shell-adapter"))]
     pub(crate) fn discard_in_flight(&self, request_id: &RequestId) {
         self.discard_in_flight_request(request_id);
     }
@@ -874,7 +885,6 @@ impl PolicyEngine {
 
     /// Admit an effect with its confirmed request token or return the refusal.
     #[cfg(any(
-        test,
         feature = "egress-adapter",
         feature = "script-adapter",
         feature = "shell-adapter"
@@ -1374,7 +1384,7 @@ impl PolicyEngine {
         reply: crate::McpReply,
     ) -> Result<(), PolicyError> {
         self.authority
-            .record_tool_response(response, reply, None, None, None)
+            .record_tool_response(response, reply, None, None, None, None)
     }
 
     /// Record the `::response` of one per-tool `tools/call`, with `output.reply` and
@@ -1391,8 +1401,9 @@ impl PolicyEngine {
             response,
             mcp_reply,
             reply.pointer("/result/structuredContent"),
-            metadata.as_ref().map(|(outcome, _)| outcome.as_str()),
-            metadata.as_ref().map(|(_, sha)| sha.as_str()),
+            metadata.as_ref().map(|meta| meta.outcome.as_str()),
+            metadata.as_ref().map(|meta| meta.content_sha256.as_str()),
+            metadata.as_ref().and_then(|meta| meta.scope.as_deref()),
         )
     }
 }

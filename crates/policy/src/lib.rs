@@ -67,7 +67,7 @@ pub use mcp_schema::{
     generate_mcp_schema_with_omissions, validate_mcp_schema_composition,
 };
 pub use observe::DecisionObserver;
-pub use outcome::{Delivery, FsResult, McpReply, Outcome, PendingToolResponse};
+pub use outcome::{Delivery, FsResult, McpReply, McpReplyOutput, Outcome, PendingToolResponse};
 pub use path::{ApprovedPath, PathRefusal, PathResolver, reported_under};
 pub use pdp_client::{ClientError, PdpClient, PdpClientConfig, RecordError};
 pub use policy::{
