@@ -4206,13 +4206,13 @@ when { context.input.since < datetime("2024-01-01") };
 forbid(principal, action == dated::Action::"since_or_text", resource)
 when { context.input.since has typeChoice0 && context.input.since.typeChoice0 < datetime("2024-01-01") };
 forbid(principal, action == dated::Action::"since_or_null", resource)
-when { context.input.since has typeChoice0 && context.input.since.typeChoice0 < datetime("2024-01-01") };
+when { context.input has since && context.input.since < datetime("2024-01-01") };
 forbid(principal, action == dated::Action::"ttl", resource)
 when { context.input.ttl > duration("1h") };
 forbid(principal, action == dated::Action::"ttl_or_text", resource)
 when { context.input.ttl has typeChoice0 && context.input.ttl.typeChoice0 > duration("1h") };
 forbid(principal, action == dated::Action::"ttl_or_null", resource)
-when { context.input.ttl has typeChoice0 && context.input.ttl.typeChoice0 > duration("1h") };
+when { context.input has ttl && context.input.ttl > duration("1h") };
 "#,
         history,
     );

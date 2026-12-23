@@ -764,7 +764,8 @@ fn lower_arg_types(tools_list: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(tools_list) else {
         return tools_list.to_string();
     };
-    lower_schema_node(&mut value);
+    let defs = BTreeMap::new();
+    lower_schema_node(&mut value, &defs);
     value.to_string()
 }
 
@@ -972,6 +973,153 @@ fn is_untyped_array_schema(map: &serde_json::Map<String, serde_json::Value>) -> 
     }
 }
 
+/// Whether a JSON Schema node represents only the JSON `null` type.
+fn is_null_schema(value: &serde_json::Value) -> bool {
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    if map.contains_key("anyOf")
+        || map.contains_key("oneOf")
+        || map.contains_key("allOf")
+        || map.contains_key("$ref")
+    {
+        return false;
+    }
+    match map.get("type") {
+        Some(serde_json::Value::String(kind)) => kind == "null",
+        Some(serde_json::Value::Array(kinds)) => {
+            !kinds.is_empty() && kinds.iter().all(|kind| kind.as_str() == Some("null"))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a JSON Schema node permits JSON `null` (via `type: [..., "null"]`, `anyOf`/`oneOf`
+/// containing a `null` branch, or a local `$ref` to such a schema).
+fn schema_is_nullable(
+    value: &serde_json::Value,
+    defs: &BTreeMap<String, serde_json::Value>,
+    depth: usize,
+) -> bool {
+    if depth >= 32 {
+        return false;
+    }
+    if is_null_schema(value) {
+        return true;
+    }
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    if let Some(wrapped) = map.get("json") {
+        return schema_is_nullable(wrapped, defs, depth + 1);
+    }
+    if let Some(reference) = map
+        .get("$ref")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|r| r.strip_prefix("#/$defs/"))
+        && let Some(target) = defs.get(reference)
+    {
+        return schema_is_nullable(target, defs, depth + 1);
+    }
+    if let Some(serde_json::Value::Array(kinds)) = map.get("type")
+        && kinds.iter().any(|kind| kind.as_str() == Some("null"))
+    {
+        return true;
+    }
+    for keyword in ["anyOf", "oneOf"] {
+        if let Some(branches) = map.get(keyword).and_then(serde_json::Value::as_array)
+            && branches
+                .iter()
+                .any(|branch| schema_is_nullable(branch, defs, depth + 1))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strip `null` branches from `anyOf`/`oneOf` unions after children have been lowered.
+/// When deduplicating remaining non-null branches leaves a single schema `T`, collapse the union
+/// directly to `T` so the generator emits a plain type with no `entity Null` or `typeChoice`.
+fn collapse_nullable_union(map: &mut serde_json::Map<String, serde_json::Value>) {
+    for keyword in ["anyOf", "oneOf"] {
+        let Some(branches) = map.get(keyword).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let mut has_null = false;
+        let mut non_null: Vec<serde_json::Value> = Vec::new();
+        for branch in branches {
+            if is_null_schema(branch) {
+                has_null = true;
+                continue;
+            }
+            if !non_null.contains(branch) {
+                non_null.push(branch.clone());
+            }
+        }
+        if !has_null || non_null.is_empty() {
+            continue;
+        }
+        if map.get("default") == Some(&serde_json::Value::Null) {
+            map.remove("default");
+        }
+        if non_null.len() == 1 {
+            if let Some(serde_json::Value::Object(single_map)) = non_null.pop() {
+                map.remove(keyword);
+                for (key, val) in single_map {
+                    map.insert(key, val);
+                }
+            }
+            return;
+        }
+        map.insert(keyword.to_string(), serde_json::Value::Array(non_null));
+    }
+}
+
+/// If `obj` is a nullable `anyOf`/`oneOf` union whose deduplicated non-null branches reduce to a
+/// single branch, return a reference to that branch.
+fn unwrap_nullable_union_ref<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+) -> Option<&'a serde_json::Value> {
+    for keyword in ["anyOf", "oneOf"] {
+        let Some(branches) = obj.get(keyword).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let mut has_null = false;
+        let mut non_null: Vec<&'a serde_json::Value> = Vec::new();
+        for branch in branches {
+            if is_null_schema(branch) {
+                has_null = true;
+                continue;
+            }
+            if !non_null.contains(&branch) {
+                non_null.push(branch);
+            }
+        }
+        if has_null && non_null.len() == 1 {
+            return Some(non_null[0]);
+        }
+    }
+    None
+}
+
+/// Whether a JSON Schema node is a pure integer/number/float numeric type (possibly nullable).
+fn is_numeric_only_schema(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    match map.get("type") {
+        Some(serde_json::Value::String(kind)) => {
+            matches!(kind.as_str(), "number" | "float" | "integer")
+        }
+        Some(serde_json::Value::Array(kinds)) => {
+            !kinds.is_empty()
+                && kinds
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .all(|kind| matches!(kind, "number" | "float" | "integer" | "null"))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a JSON Schema node lowers a JSON floating-point `number`/`float` to Cedar `Long`.
 fn is_lowered_number_schema(map: &serde_json::Map<String, serde_json::Value>) -> bool {
     match map.get("type") {
@@ -996,15 +1144,80 @@ fn is_lowered_number_schema(map: &serde_json::Map<String, serde_json::Value>) ->
                         .filter_map(serde_json::Value::as_str)
                         .all(|k| matches!(k, "number" | "float" | "integer" | "null")))
         }
-        _ => false,
+        _ => {
+            for keyword in ["anyOf", "oneOf"] {
+                let Some(branches) = map.get(keyword).and_then(serde_json::Value::as_array) else {
+                    continue;
+                };
+                let mut has_null = false;
+                let mut has_lowered = false;
+                let mut all_numeric = true;
+                let mut non_null_count = 0usize;
+                for branch in branches {
+                    if is_null_schema(branch) {
+                        has_null = true;
+                        continue;
+                    }
+                    non_null_count += 1;
+                    let Some(branch_map) = branch.as_object() else {
+                        all_numeric = false;
+                        break;
+                    };
+                    if is_lowered_number_schema(branch_map) {
+                        has_lowered = true;
+                    }
+                    if !is_numeric_only_schema(branch_map) {
+                        all_numeric = false;
+                        break;
+                    }
+                }
+                if has_null && non_null_count > 0 && all_numeric && has_lowered {
+                    return true;
+                }
+            }
+            false
+        }
     }
 }
 
-/// Recursively lower schema nodes: lower untyped arrays to `items: {"type": "string"}`, remove
-/// `enum`, and lower each `type` to base types.
-fn lower_schema_node(value: &mut serde_json::Value) {
+/// Recursively lower schema nodes: make nullable object properties optional in Cedar, lower untyped
+/// arrays to `items: {"type": "string"}`, remove `enum`, lower each `type` to base types, and
+/// collapse nullable `anyOf`/`oneOf` unions.
+fn lower_schema_node(value: &mut serde_json::Value, defs: &BTreeMap<String, serde_json::Value>) {
     match value {
         serde_json::Value::Object(map) => {
+            let owned_defs;
+            let active_defs = if map.contains_key("$defs") {
+                owned_defs = {
+                    let mut merged = defs.clone();
+                    collect_defs(map, &mut merged);
+                    merged
+                };
+                &owned_defs
+            } else {
+                defs
+            };
+
+            if let Some(properties) = map.get("properties").and_then(serde_json::Value::as_object)
+                && map.get("required").is_some_and(serde_json::Value::is_array)
+            {
+                let nullable_props: BTreeSet<String> = properties
+                    .iter()
+                    .filter(|(_, prop_schema)| schema_is_nullable(prop_schema, active_defs, 0))
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                if !nullable_props.is_empty()
+                    && let Some(required) = map
+                        .get_mut("required")
+                        .and_then(serde_json::Value::as_array_mut)
+                {
+                    required.retain(|item| {
+                        item.as_str()
+                            .is_none_or(|name| !nullable_props.contains(name))
+                    });
+                }
+            }
+
             if is_untyped_array_schema(map) {
                 map.insert("items".to_string(), serde_json::json!({"type": "string"}));
             }
@@ -1013,12 +1226,13 @@ fn lower_schema_node(value: &mut serde_json::Value) {
                 map.insert("type".to_string(), ty);
             }
             for child in map.values_mut() {
-                lower_schema_node(child);
+                lower_schema_node(child, active_defs);
             }
+            collapse_nullable_union(map);
         }
         serde_json::Value::Array(items) => {
             for child in items {
-                lower_schema_node(child);
+                lower_schema_node(child, defs);
             }
         }
         _ => {}
@@ -1152,6 +1366,10 @@ fn resolve_json_schema<'a>(
             && let Some(target) = defs.get(reference)
         {
             schema = target;
+            continue;
+        }
+        if let Some(unwrapped) = unwrap_nullable_union_ref(obj) {
+            schema = unwrapped;
             continue;
         }
         break;
@@ -3147,9 +3365,10 @@ namespace Box {
         }
         "#;
         let generated = generate_mcp_schema("srv", tools).expect("schema generates");
-        // A nullable string collapses to `String`; a nullable number to `Long`.
-        assert!(generated.contains("note: String"), "{generated}");
-        assert!(generated.contains("count: Long"), "{generated}");
+        // Nullable fields collapse to optional scalar types with no `entity Null`.
+        assert!(generated.contains("note?: String"), "{generated}");
+        assert!(generated.contains("count?: Long"), "{generated}");
+        assert!(!generated.contains("entity Null"), "{generated}");
         // No opaque `Number` entity survives, even inside a genuine multi-type union.
         assert!(!generated.contains("entity Number"), "{generated}");
         validate_mcp_schema_composition(&[("srv", &generated)]).expect("composes");
@@ -3224,6 +3443,8 @@ namespace Box {
         "#;
         let generated = generate_mcp_schema("wiki", tools).expect("schema generates");
         assert!(generated.contains("note?: String"), "{generated}");
+        assert!(generated.contains("since?: datetime"), "{generated}");
+        assert!(!generated.contains("entity Null"), "{generated}");
         let schema = crate::schema::action_schema(&[generated]).expect("schema composes");
         let identity = crate::schema::ActionIdentity::mcp_tool("wiki", "ask");
         let action = identity.cedar_uid().expect("tool action");
@@ -3275,9 +3496,7 @@ namespace Box {
                 }),
                 serde_json::json!({
                     "repoName": {"typeChoice0": "a/b"},
-                    "since": {"typeChoice0": {
-                        "__extn": {"fn": "datetime", "arg": "2025-01-01T00:00:00Z"}
-                    }},
+                    "since": {"__extn": {"fn": "datetime", "arg": "2025-01-01T00:00:00Z"}},
                     "at": {
                         "typeChoice0": {"__extn": {"fn": "datetime", "arg": "2025-01-01"}},
                         "typeChoice1": "2025-01-01"
@@ -3326,7 +3545,6 @@ namespace Box {
             serde_json::json!({"repoName": ["a/b", 7]}),
             serde_json::json!({"repoName": {"typeChoice0": "a/b"}}),
             serde_json::json!({"repoName": "a/b", "limit": true}),
-            serde_json::json!({"repoName": "a/b", "since": "not a date"}),
             serde_json::json!({"repoName": "a/b", "host": "10.0.0.1\")"}),
             serde_json::json!({"repoName": "a/b", "filter": {"labels": ["bug"]}}),
             serde_json::json!({"repoName": "a/b", "filter": {"labels": [{"title": "bug"}]}}),
@@ -3339,6 +3557,19 @@ namespace Box {
                 "{arguments}: {refusal}"
             );
         }
+
+        // `since` collapsed from a nullable datetime union to an optional `datetime` attribute.
+        assert_eq!(
+            decided(serde_json::json!({"repoName": "a/b", "since": null}))
+                .expect("null on nullable datetime is omitted"),
+            serde_json::json!({"repoName": {"typeChoice0": "a/b"}})
+        );
+        let bad_since = decided(serde_json::json!({"repoName": "a/b", "since": "not a date"}))
+            .expect_err("an invalid datetime string is refused");
+        assert!(
+            bad_since.to_string().contains("is not a datetime"),
+            "{bad_since}"
+        );
     }
 
     #[test]
@@ -3673,5 +3904,174 @@ namespace Box {
 
         validate_mcp_schema_composition(&[("a", &first), ("a___b", &second)])
             .expect("server namespaces keep the actions distinct");
+    }
+
+    #[test]
+    fn nullable_anyof_and_oneof_collapse_to_optional_typed_attributes() {
+        let tools = r#"
+        {
+            "result": {
+                "tools": [{
+                    "name": "update_item",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "strict_id": {"type": "string"},
+                            "opt_label": {
+                                "anyOf": [{"type": "string"}, {"type": "null"}],
+                                "default": null
+                            },
+                            "req_label": {
+                                "anyOf": [{"type": "null"}, {"type": "string"}]
+                            },
+                            "ratio": {
+                                "anyOf": [{"type": "number"}, {"type": "null"}]
+                            },
+                            "dedup_num": {
+                                "anyOf": [
+                                    {"type": "number"},
+                                    {"type": "integer"},
+                                    {"type": "null"}
+                                ]
+                            },
+                            "items_free": {
+                                "anyOf": [
+                                    {"type": "array", "items": {"type": "object"}},
+                                    {"type": "null"}
+                                ]
+                            },
+                            "untyped_list": {
+                                "oneOf": [
+                                    {"type": "array", "items": {}},
+                                    {"type": "null"}
+                                ]
+                            },
+                            "multi_choice": {
+                                "anyOf": [
+                                    {"type": "string"},
+                                    {"type": "integer"},
+                                    {"type": "null"}
+                                ]
+                            }
+                        },
+                        "required": [
+                            "strict_id",
+                            "req_label",
+                            "ratio",
+                            "dedup_num",
+                            "untyped_list",
+                            "multi_choice"
+                        ]
+                    }
+                }]
+            }
+        }
+        "#;
+        let generated = generate_mcp_schema("catalog", tools).expect("schema generates");
+        assert!(!generated.contains("entity Null"), "{generated}");
+        assert!(generated.contains("strict_id: String"), "{generated}");
+        assert!(generated.contains("opt_label?: String"), "{generated}");
+        assert!(generated.contains("req_label?: String"), "{generated}");
+        assert!(generated.contains("ratio?: Long"), "{generated}");
+        assert!(generated.contains("dedup_num?: Long"), "{generated}");
+        assert!(
+            generated.contains("untyped_list?: Set<String>"),
+            "{generated}"
+        );
+        assert!(generated.contains("items_free?: Set<"), "{generated}");
+        assert!(generated.contains("multi_choice?:"), "{generated}");
+        assert!(generated.contains(LOWERED_NUMBER_ANNOTATION), "{generated}");
+        assert!(generated.contains(OPEN_RECORD_ANNOTATION), "{generated}");
+        assert!(generated.contains(UNTYPED_ARRAY_ANNOTATION), "{generated}");
+        validate_mcp_schema_composition(&[("catalog", &generated)]).expect("composes");
+
+        let schema = crate::schema::action_schema(&[generated]).expect("schema composes");
+        let identity = crate::schema::ActionIdentity::mcp_tool("catalog", "update_item");
+        let action = identity.cedar_uid().expect("tool action");
+        let decide = |arguments: &serde_json::Value| {
+            let conformed = schema
+                .tool_inputs
+                .conform(&action, arguments)?
+                .expect("tool input declared");
+            let request = crate::Request::McpCall {
+                server: "catalog",
+                method: "tools/call",
+                tool: Some("update_item"),
+                prompt: None,
+                uri: None,
+                arguments: Some(&conformed),
+            };
+            crate::schema::to_cedar_request(
+                &crate::Principal::agent(),
+                &request,
+                &identity,
+                &schema.cedar,
+            )?;
+            Ok::<_, crate::PolicyError>(conformed)
+        };
+
+        // Explicit JSON nulls on nullable fields are omitted in Cedar while raw args stay intact.
+        let with_nulls = serde_json::json!({
+            "strict_id": "item-1",
+            "opt_label": null,
+            "req_label": null,
+            "ratio": null,
+            "dedup_num": null,
+            "items_free": null,
+            "untyped_list": null,
+            "multi_choice": null
+        });
+        assert_eq!(
+            decide(&with_nulls).expect("nulls on nullable fields are allowed"),
+            serde_json::json!({"strict_id": "item-1"})
+        );
+        assert_eq!(with_nulls["opt_label"], serde_json::Value::Null);
+        assert_eq!(with_nulls["req_label"], serde_json::Value::Null);
+
+        // Omitting optional fields is allowed.
+        assert_eq!(
+            decide(&serde_json::json!({"strict_id": "item-2"})).expect("omitted fields allowed"),
+            serde_json::json!({"strict_id": "item-2"})
+        );
+
+        // Non-null values conform with lowered-number, open-record, untyped-array, and union rules.
+        let populated = serde_json::json!({
+            "strict_id": "item-3",
+            "opt_label": "alpha",
+            "req_label": "beta",
+            "ratio": 0.75,
+            "dedup_num": 12.9,
+            "items_free": [{"k": 1, "nested": "ok"}],
+            "untyped_list": [1, "x", true],
+            "multi_choice": 42
+        });
+        assert_eq!(
+            decide(&populated).expect("valid non-null values allowed"),
+            serde_json::json!({
+                "strict_id": "item-3",
+                "opt_label": "alpha",
+                "req_label": "beta",
+                "ratio": 0,
+                "dedup_num": 12,
+                "items_free": [{}],
+                "untyped_list": ["1", "x", "true"],
+                "multi_choice": {"typeChoice1": 42}
+            })
+        );
+
+        // Required non-nullable field still rejects null, wrong types, and undeclared extra keys.
+        for rejected in [
+            serde_json::json!({"strict_id": null}),
+            serde_json::json!({"strict_id": "item-4", "req_label": 123}),
+            serde_json::json!({"strict_id": "item-4", "ratio": true}),
+            serde_json::json!({"strict_id": "item-4", "items_free": ["not-an-object"]}),
+            serde_json::json!({"strict_id": "item-4", "multi_choice": true}),
+            serde_json::json!({"strict_id": "item-4", "undeclared_extra": "blocked"}),
+        ] {
+            assert!(
+                decide(&rejected).is_err(),
+                "invalid payload must be rejected: {rejected}"
+            );
+        }
     }
 }

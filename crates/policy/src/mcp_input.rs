@@ -173,20 +173,24 @@ impl ResolvedInputs {
                         }
                     }
                 }
-                fields
-                    .iter()
-                    .filter(|(name, _)| {
-                        !open || attributes.is_some_and(|attributes| attributes.contains_key(*name))
-                    })
-                    .map(|(name, field)| {
-                        let field = match attributes.and_then(|attributes| attributes.get(name)) {
-                            Some(attribute) => self.conform_value(field, attribute)?,
-                            None => field.clone(),
-                        };
-                        Ok((name.clone(), field))
-                    })
-                    .collect::<Result<Map<_, _>, _>>()
-                    .map(Value::Object)
+                let mut conformed = Map::new();
+                for (name, field) in fields {
+                    if open && !attributes.is_some_and(|attributes| attributes.contains_key(name)) {
+                        continue;
+                    }
+                    let Some(attribute) = attributes.and_then(|attributes| attributes.get(name))
+                    else {
+                        conformed.insert(name.clone(), field.clone());
+                        continue;
+                    };
+                    let required =
+                        attribute.get("required").and_then(Value::as_bool) != Some(false);
+                    if field.is_null() && !required && !self.accepts_null_entity(attribute, 0) {
+                        continue;
+                    }
+                    conformed.insert(name.clone(), self.conform_value(field, attribute)?);
+                }
+                Ok(Value::Object(conformed))
             }
             (Some("Record"), _) => Err(PolicyError::Schema(format!(
                 "invalid MCP tool arguments: expected object, got {}",
@@ -224,6 +228,16 @@ impl ResolvedInputs {
                 "invalid MCP tool arguments: expected integer, got {}",
                 shown(value)
             ))),
+            (Some("String"), Value::String(_)) => Ok(value.clone()),
+            (Some("String"), _) => Err(PolicyError::Schema(format!(
+                "invalid MCP tool arguments: expected string, got {}",
+                shown(value)
+            ))),
+            (Some("Bool" | "Boolean"), Value::Bool(_)) => Ok(value.clone()),
+            (Some("Bool" | "Boolean"), _) => Err(PolicyError::Schema(format!(
+                "invalid MCP tool arguments: expected boolean, got {}",
+                shown(value)
+            ))),
             (_, Value::String(text)) if let Some(name) = extension_name(ty) => {
                 extension_value(name, text).ok_or_else(|| {
                     PolicyError::Schema(format!(
@@ -232,6 +246,16 @@ impl ResolvedInputs {
                     ))
                 })
             }
+            (_, _) if let Some(name) = extension_name(ty) => Err(PolicyError::Schema(format!(
+                "invalid MCP tool arguments: expected {name} string, got {}",
+                shown(value)
+            ))),
+            (_, Value::Null) if let Some(entity_type) = null_entity_type(ty) => {
+                Ok(null_entity_value(entity_type))
+            }
+            (_, Value::Null) => Err(PolicyError::Schema(
+                "invalid MCP tool arguments: null is not allowed for this argument".to_string(),
+            )),
             _ => Ok(value.clone()),
         }
     }
@@ -247,6 +271,9 @@ impl ResolvedInputs {
         match (ty.get("type").and_then(Value::as_str)?, value) {
             ("String", Value::String(_)) | ("Bool" | "Boolean", Value::Bool(_)) => {
                 Some(value.clone())
+            }
+            (_, Value::Null) if let Some(entity_type) = null_entity_type(ty) => {
+                Some(null_entity_value(entity_type))
             }
             ("Long", Value::Number(number)) if lowered_number => {
                 lowered_number_to_i64(number).map(Value::from)
@@ -290,15 +317,21 @@ impl ResolvedInputs {
                 if !required_present {
                     return None;
                 }
-                fields
-                    .iter()
-                    .filter(|(name, _)| !open || attributes.contains_key(*name))
-                    .map(|(name, field)| {
-                        self.member_value(field, attributes.get(name)?)
-                            .map(|field| (name.clone(), field))
-                    })
-                    .collect::<Option<Map<_, _>>>()
-                    .map(Value::Object)
+                let mut conformed = Map::new();
+                for (name, field) in fields {
+                    if open && !attributes.contains_key(name) {
+                        continue;
+                    }
+                    let attribute = attributes.get(name)?;
+                    let required =
+                        attribute.get("required").and_then(Value::as_bool) != Some(false);
+                    if field.is_null() && !required && !self.accepts_null_entity(attribute, 0) {
+                        continue;
+                    }
+                    let field = self.member_value(field, attribute)?;
+                    conformed.insert(name.clone(), field);
+                }
+                Some(Value::Object(conformed))
             }
             _ => None,
         }
@@ -411,6 +444,36 @@ impl ResolvedInputs {
             .collect::<Map<_, _>>();
         (!placed.is_empty()).then_some(Value::Object(placed))
     }
+
+    fn accepts_null_entity(&self, raw_ty: &Value, depth: usize) -> bool {
+        if depth >= 32 {
+            return false;
+        }
+        let ty = self.resolve(raw_ty);
+        if null_entity_type(ty).is_some() {
+            return true;
+        }
+        if let Some(members) = union_members(ty) {
+            return members
+                .into_iter()
+                .any(|(_, member)| self.accepts_null_entity(member, depth + 1));
+        }
+        false
+    }
+}
+
+/// The resolved Cedar entity type name when `ty` names a legacy `Null` entity.
+fn null_entity_type(ty: &Value) -> Option<&str> {
+    let name = match ty.get("type").and_then(Value::as_str)? {
+        "Entity" | "EntityOrCommon" => ty.get("name").and_then(Value::as_str)?,
+        other => other,
+    };
+    (name == "Null" || name.ends_with("::Null")).then_some(name)
+}
+
+/// Cedar's JSON entity encoding for a legacy `Null` entity value.
+fn null_entity_value(entity_type: &str) -> Value {
+    json!({"__entity": {"type": entity_type, "id": "null"}})
 }
 
 /// Whether the generated schema carries `annotation = "true"` on `ty`.
@@ -742,5 +805,118 @@ mod tests {
             Some(json!({"__extn": {"fn": "decimal", "arg": "1.5"}}))
         );
         assert_eq!(extension_value("ipaddr", "010.0.0.1"), None);
+    }
+
+    #[test]
+    fn conform_omits_optional_nulls_and_rejects_required_nulls() {
+        let fragment = r#"
+namespace svc {
+  action "run" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: {
+      input: {
+        req_text: String,
+        req_flag: Bool,
+        req_choice: { typeChoice0?: String, typeChoice1?: Long },
+        opt_text?: String,
+        opt_num?: Long,
+      }
+    }
+  };
+}
+"#;
+        let schema = crate::schema::action_schema(&[fragment.to_string()]).expect("schema loads");
+        let action = crate::schema::ActionIdentity::mcp_tool("svc", "run")
+            .cedar_uid()
+            .expect("action uid");
+
+        let raw = json!({
+            "req_text": "ok",
+            "req_flag": true,
+            "req_choice": "v",
+            "opt_text": null,
+            "opt_num": null
+        });
+        let conformed = schema
+            .tool_inputs
+            .conform(&action, &raw)
+            .expect("optional nulls conform")
+            .expect("tool input declared");
+        assert_eq!(
+            conformed,
+            json!({
+                "req_text": "ok",
+                "req_flag": true,
+                "req_choice": {"typeChoice0": "v"}
+            })
+        );
+        assert_eq!(raw["opt_text"], Value::Null);
+        assert_eq!(raw["opt_num"], Value::Null);
+
+        for invalid in [
+            json!({"req_text": null, "req_flag": true, "req_choice": "v"}),
+            json!({"req_text": "ok", "req_flag": null, "req_choice": "v"}),
+            json!({"req_text": "ok", "req_flag": true, "req_choice": null}),
+            json!({"req_text": "ok", "req_flag": true, "req_choice": "v", "extra": 1}),
+        ] {
+            assert!(
+                schema.tool_inputs.conform(&action, &invalid).is_err(),
+                "expected rejection for {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn conform_supports_legacy_null_entity_union_member() {
+        let fragment = r#"
+namespace legacy {
+  entity Null;
+  action "fetch" appliesTo {
+    principal: [Box::Agent],
+    resource: [Box::Resource],
+    context: {
+      input: {
+        req_maybe: { typeChoice0?: String, typeChoice1?: legacy::Null },
+        opt_maybe?: { typeChoice0?: String, typeChoice1?: legacy::Null },
+      }
+    }
+  };
+}
+"#;
+        let schema = crate::schema::action_schema(&[fragment.to_string()]).expect("schema loads");
+        let action = crate::schema::ActionIdentity::mcp_tool("legacy", "fetch")
+            .cedar_uid()
+            .expect("action uid");
+
+        let conformed = schema
+            .tool_inputs
+            .conform(&action, &json!({"req_maybe": null, "opt_maybe": null}))
+            .expect("legacy Null entity accepts JSON null")
+            .expect("tool input declared");
+        assert_eq!(
+            conformed,
+            json!({
+                "req_maybe": {"typeChoice1": {"__entity": {"type": "legacy::Null", "id": "null"}}},
+                "opt_maybe": {"typeChoice1": {"__entity": {"type": "legacy::Null", "id": "null"}}}
+            })
+        );
+
+        let conformed_str = schema
+            .tool_inputs
+            .conform(&action, &json!({"req_maybe": "hello"}))
+            .expect("string branch conforms")
+            .expect("tool input declared");
+        assert_eq!(
+            conformed_str,
+            json!({"req_maybe": {"typeChoice0": "hello"}})
+        );
+
+        assert!(
+            schema
+                .tool_inputs
+                .conform(&action, &json!({"req_maybe": 123}))
+                .is_err()
+        );
     }
 }
