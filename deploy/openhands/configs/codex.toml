@@ -91,3 +91,145 @@ exec = [
   "/usr/local/bin/node",
   "/usr/local/lib/node_modules",
 ]
+
+# Contained leaf tool declarations for workspace development commands spawned through the Shell.
+# Each `[tool.<name>]` runs in its own Linux namespace sandbox with broad exec over its declared
+# read/write grants (so `[tool.<name>.filesystem]` does not declare `exec`, and `/tmp` is already
+# mounted as a private writable tmpfs rather than granted from the host).
+
+[tool.git]
+command = ["/usr/bin/git"]
+
+[tool.git.env]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+LANG = "C.UTF-8"
+HOME = "/tmp/grimsel-agent-home"
+TMPDIR = "/tmp"
+GIT_TERMINAL_PROMPT = "0"
+
+[tool.git.filesystem]
+read = [
+  "/workspace",
+  "/usr/lib",
+  "/usr/share/git-core",
+  "/etc/ssl",
+  "/etc/ca-certificates",
+  "/usr/share/ca-certificates",
+]
+write = [
+  "/workspace",
+]
+read_file = [
+  "/etc/ld.so.cache",
+  "/etc/resolv.conf",
+  "/etc/hosts",
+  "/etc/nsswitch.conf",
+  "/etc/passwd",
+  "/usr/bin/sh",
+]
+
+[tool.node]
+command = ["/usr/local/bin/node"]
+
+[tool.node.env]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+LANG = "C.UTF-8"
+HOME = "/tmp/grimsel-agent-home"
+TMPDIR = "/tmp"
+NO_COLOR = "1"
+
+[tool.node.filesystem]
+read = [
+  "/workspace",
+  "/usr/lib",
+  "/usr/local/lib/node_modules",
+  "/etc/ssl",
+  "/etc/ca-certificates",
+  "/usr/share/ca-certificates",
+]
+write = [
+  "/workspace",
+]
+read_file = [
+  "/etc/ld.so.cache",
+  "/etc/resolv.conf",
+  "/etc/hosts",
+  "/etc/nsswitch.conf",
+  "/etc/passwd",
+  "/usr/bin/env",
+  "/usr/bin/sh",
+]
+
+# `/usr/local/bin/npm` and `/usr/local/bin/npx` are symlinks into `/usr/local/lib/node_modules/npm/bin/`.
+# Target the canonical script entrypoints directly so relative `require('../lib/cli.js')` resolves
+# under `/usr/local/lib/node_modules` inside Linux containment; bare `npm` / `npx` invocations in
+# the Shell resolve on host `PATH` to the same canonical `program_path` and match these tables.
+# Their `#!/usr/bin/env node` shebang interpreters are granted explicitly via `read_file`.
+
+[tool.npm]
+command = ["/usr/local/lib/node_modules/npm/bin/npm-cli.js"]
+
+[tool.npm.env]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+LANG = "C.UTF-8"
+HOME = "/tmp/grimsel-agent-home"
+TMPDIR = "/tmp"
+NPM_CONFIG_CACHE = "/tmp/npm-cache"
+NO_COLOR = "1"
+
+[tool.npm.filesystem]
+read = [
+  "/workspace",
+  "/usr/lib",
+  "/usr/local/lib/node_modules",
+  "/etc/ssl",
+  "/etc/ca-certificates",
+  "/usr/share/ca-certificates",
+]
+write = [
+  "/workspace",
+]
+read_file = [
+  "/etc/ld.so.cache",
+  "/etc/resolv.conf",
+  "/etc/hosts",
+  "/etc/nsswitch.conf",
+  "/etc/passwd",
+  "/usr/bin/env",
+  "/usr/bin/sh",
+  "/usr/local/bin/node",
+]
+
+[tool.npx]
+command = ["/usr/local/lib/node_modules/npm/bin/npx-cli.js"]
+
+[tool.npx.env]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+LANG = "C.UTF-8"
+HOME = "/tmp/grimsel-agent-home"
+TMPDIR = "/tmp"
+NPM_CONFIG_CACHE = "/tmp/npm-cache"
+NO_COLOR = "1"
+
+[tool.npx.filesystem]
+read = [
+  "/workspace",
+  "/usr/lib",
+  "/usr/local/lib/node_modules",
+  "/etc/ssl",
+  "/etc/ca-certificates",
+  "/usr/share/ca-certificates",
+]
+write = [
+  "/workspace",
+]
+read_file = [
+  "/etc/ld.so.cache",
+  "/etc/resolv.conf",
+  "/etc/hosts",
+  "/etc/nsswitch.conf",
+  "/etc/passwd",
+  "/usr/bin/env",
+  "/usr/bin/sh",
+  "/usr/local/bin/node",
+]

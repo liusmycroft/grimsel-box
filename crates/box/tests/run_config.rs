@@ -1261,3 +1261,291 @@ fn an_authority_source_with_a_hard_link_alias_is_refused() {
         std::fs::read(&fixture.config).expect("the config remains")
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn openhands_codex_config_starts_harmless_workload_with_temp_roots() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !namespace_launcher_is_usable() {
+        return;
+    }
+
+    let replace_exact = |text: &str, from: &str, to: &str, expected: usize, label: &str| {
+        let count = text.matches(from).count();
+        assert_eq!(
+            count, expected,
+            "codex.toml expected {expected} occurrence(s) of {label} ({from}), found {count}"
+        );
+        let updated = text.replace(from, to);
+        assert_ne!(updated, text, "replacement for {label} must change config");
+        assert!(
+            !updated.contains(from),
+            "replacement for {label} left {from} behind"
+        );
+        updated
+    };
+
+    let codex_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/openhands/configs/codex.toml");
+    let home = support::fixture::short_temporary_home();
+    let root = home.path().canonicalize().expect("canonical temp home");
+    let operator_home = root.join("operator");
+    let box_dir = root.join("codex-box");
+    let workspace_dir = root.join("workspace");
+    let agent_home = root.join("agent-home");
+    let cfg_dir = root.join("config");
+    let tools_root = root.join("tools");
+    for path in [
+        &operator_home,
+        &workspace_dir,
+        &agent_home,
+        &cfg_dir,
+        &tools_root.join("bin"),
+        &tools_root.join("lib/usr-lib"),
+        &tools_root.join("lib/node_modules/npm/bin"),
+        &tools_root.join("share/git-core"),
+        &tools_root.join("share/ca-certificates"),
+        &tools_root.join("etc/ssl"),
+        &tools_root.join("etc/ca-certificates"),
+    ] {
+        std::fs::create_dir_all(path).expect("create temp directory");
+    }
+
+    let create_exec = |path: &Path| {
+        std::fs::write(path, b"stub-executable\n").expect("write stub executable");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub executable");
+    };
+    let create_file = |path: &Path| {
+        std::fs::write(path, b"stub\n").expect("write stub file");
+    };
+
+    let git_bin = tools_root.join("bin/git");
+    let node_bin = tools_root.join("bin/node");
+    let env_bin = tools_root.join("bin/env");
+    let sh_bin = tools_root.join("bin/sh");
+    let npm_cli = tools_root.join("lib/node_modules/npm/bin/npm-cli.js");
+    let npx_cli = tools_root.join("lib/node_modules/npm/bin/npx-cli.js");
+    for bin in [&git_bin, &node_bin, &env_bin, &sh_bin, &npm_cli, &npx_cli] {
+        create_exec(bin);
+    }
+
+    let ld_cache = tools_root.join("etc/ld.so.cache");
+    let resolv_conf = tools_root.join("etc/resolv.conf");
+    let hosts = tools_root.join("etc/hosts");
+    let nsswitch = tools_root.join("etc/nsswitch.conf");
+    let passwd = tools_root.join("etc/passwd");
+    for file in [&ld_cache, &resolv_conf, &hosts, &nsswitch, &passwd] {
+        create_file(file);
+    }
+
+    let usr_lib = tools_root.join("lib/usr-lib");
+    let node_modules = tools_root.join("lib/node_modules");
+    let git_core = tools_root.join("share/git-core");
+    let share_ca = tools_root.join("share/ca-certificates");
+    let etc_ssl = tools_root.join("etc/ssl");
+    let etc_ca = tools_root.join("etc/ca-certificates");
+
+    let raw = std::fs::read_to_string(&codex_path).expect("read codex.toml");
+    let rewritten = replace_exact(
+        &raw,
+        "box_dir = \"/tmp/grimsel-box-state/oh-codex\"",
+        &format!("box_dir = {:?}", box_dir),
+        1,
+        "box_dir",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "url = \"http://127.0.0.1:8080\"",
+        "url = \"http://127.0.0.1:1\"",
+        1,
+        "grimsel url",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "command = [\n  \"/usr/local/bin/node\",\n  \"/usr/local/lib/node_modules/@agentclientprotocol/codex-acp/dist/index.js\",\n  \"-c\",\n  'sandbox_mode=\"danger-full-access\"',\n  \"-c\",\n  \"check_for_update_on_startup=false\",\n]",
+        &format!("command = [{:?}]", no_op_program()),
+        1,
+        "agent command",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "workspace = \"/workspace\"",
+        &format!("workspace = {:?}", workspace_dir),
+        1,
+        "agent workspace",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/workspace\"",
+        &format!("{:?}", workspace_dir),
+        8,
+        "tool workspace grants",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "HOME = \"/tmp/grimsel-agent-home\"",
+        &format!("HOME = {:?}", agent_home),
+        5,
+        "agent and tool HOME",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/usr/bin/git\"",
+        &format!("{:?}", git_bin),
+        1,
+        "git executable",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/usr/local/bin/node\"",
+        &format!("{:?}", node_bin),
+        4,
+        "node executable",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/usr/local/lib/node_modules/npm/bin/npm-cli.js\"",
+        &format!("{:?}", npm_cli),
+        1,
+        "npm entrypoint",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/usr/local/lib/node_modules/npm/bin/npx-cli.js\"",
+        &format!("{:?}", npx_cli),
+        1,
+        "npx entrypoint",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/usr/local/lib/node_modules\"",
+        &format!("{:?}", node_modules),
+        5,
+        "node_modules root",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/usr/share/git-core\"",
+        &format!("{:?}", git_core),
+        1,
+        "git-core root",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/usr/lib\"",
+        &format!("{:?}", usr_lib),
+        5,
+        "usr/lib root",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/etc/ssl\"",
+        &format!("{:?}", etc_ssl),
+        5,
+        "etc/ssl root",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/etc/ca-certificates\"",
+        &format!("{:?}", etc_ca),
+        5,
+        "etc/ca-certificates root",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/usr/share/ca-certificates\"",
+        &format!("{:?}", share_ca),
+        5,
+        "share/ca-certificates root",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/etc/ld.so.cache\"",
+        &format!("{:?}", ld_cache),
+        5,
+        "ld.so.cache file",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/etc/resolv.conf\"",
+        &format!("{:?}", resolv_conf),
+        5,
+        "resolv.conf file",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/etc/hosts\"",
+        &format!("{:?}", hosts),
+        5,
+        "hosts file",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/etc/nsswitch.conf\"",
+        &format!("{:?}", nsswitch),
+        5,
+        "nsswitch.conf file",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/etc/passwd\"",
+        &format!("{:?}", passwd),
+        5,
+        "passwd file",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/usr/bin/env\"",
+        &format!("{:?}", env_bin),
+        4,
+        "env executable",
+    );
+    let rewritten = replace_exact(
+        &rewritten,
+        "\"/usr/bin/sh\"",
+        &format!("{:?}", sh_bin),
+        4,
+        "sh executable",
+    );
+
+    let cfg_path = cfg_dir.join("codex.toml");
+    std::fs::write(&cfg_path, rewritten).expect("write startup codex.toml");
+
+    let output = Command::new(box_binary())
+        .arg("run")
+        .arg("--config")
+        .arg(&cfg_path)
+        .current_dir(&workspace_dir)
+        .env("HOME", &operator_home)
+        .env("GRIMSEL_SCOPED_TOKEN", "disposable")
+        .output()
+        .expect("spawn strands-box run");
+
+    let combined = text(&output);
+    assert!(
+        output.status.success(),
+        "harmless codex startup must exit 0 without /tmp/grimsel-agent-home: {combined}"
+    );
+    for code in ["B0101", "B0102", "B0111"] {
+        assert!(
+            !combined.contains(code),
+            "unexpected diagnostic {code} in startup output: {combined}"
+        );
+    }
+    for table in ["[tool.git]", "[tool.node]", "[tool.npm]", "[tool.npx]"] {
+        assert!(
+            combined.contains(table),
+            "expected leaf grant disclosure for {table}: {combined}"
+        );
+    }
+    assert!(
+        combined.contains(&workspace_dir.display().to_string()),
+        "expected relocated workspace root in disclosure: {combined}"
+    );
+    assert!(
+        !combined.contains("/tmp/grimsel-agent-home"),
+        "startup output must not depend on /tmp/grimsel-agent-home: {combined}"
+    );
+}

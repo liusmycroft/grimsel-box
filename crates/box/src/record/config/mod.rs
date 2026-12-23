@@ -6879,4 +6879,568 @@ heartbeat_interval_secs = 15
             request.record
         );
     }
+
+    fn replace_exact(
+        text: &str,
+        from: &str,
+        to: &str,
+        expected_count: usize,
+        label: &str,
+    ) -> String {
+        let found = text.matches(from).count();
+        assert_eq!(
+            found, expected_count,
+            "codex.toml expected {expected_count} occurrence(s) of {label} ({from}), found {found}"
+        );
+        let updated = text.replace(from, to);
+        assert_ne!(
+            updated, text,
+            "replacement for {label} must modify codex.toml"
+        );
+        assert!(
+            !updated.contains(from),
+            "replacement for {label} left literal {from} behind"
+        );
+        updated
+    }
+
+    fn temp_root_for_grants() -> tempfile::TempDir {
+        #[cfg(unix)]
+        {
+            if Path::new("/var/tmp").is_dir() {
+                return tempfile::Builder::new()
+                    .prefix("sb-codex-")
+                    .tempdir_in("/var/tmp")
+                    .expect("tempdir in /var/tmp");
+            }
+        }
+        tempfile::tempdir().expect("tempdir")
+    }
+
+    #[test]
+    fn openhands_codex_config_loads_with_canonical_tool_declarations() {
+        let codex_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/openhands/configs/codex.toml");
+        assert!(
+            codex_path.is_file(),
+            "expected codex.toml at {}",
+            codex_path.display()
+        );
+
+        // Verify the unmodified checked-in file parses cleanly through `ConfigFile::read`.
+        let parsed = ConfigFile::read(&codex_path).expect("parse checked-in codex.toml");
+        assert!(parsed.grimsel.is_some());
+        assert!(parsed.agent.is_some());
+
+        // Relocate container paths into a temporary directory and verify every substitution
+        // individually before reading or locking `box_dir`.
+        let dir = temp_root_for_grants();
+        let work = dir.path().canonicalize().expect("canonical tempdir");
+        let box_dir = work.join("codex-box");
+        let workspace_dir = work.join("workspace");
+        let agent_home = work.join("agent-home");
+        std::fs::create_dir(&workspace_dir).expect("create temp workspace");
+        std::fs::create_dir(&agent_home).expect("create temp agent home");
+
+        let raw = std::fs::read_to_string(&codex_path).expect("read codex.toml");
+        let rewritten = replace_exact(
+            &raw,
+            "box_dir = \"/tmp/grimsel-box-state/oh-codex\"",
+            &format!("box_dir = {:?}", box_dir),
+            1,
+            "box_dir",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "workspace = \"/workspace\"",
+            &format!("workspace = {:?}", workspace_dir),
+            1,
+            "agent workspace",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/workspace\"",
+            &format!("{:?}", workspace_dir),
+            8,
+            "tool workspace grants",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "HOME = \"/tmp/grimsel-agent-home\"",
+            &format!("HOME = {:?}", agent_home),
+            5,
+            "agent and tool HOME",
+        );
+
+        let cfg_dir = work.join("config");
+        std::fs::create_dir(&cfg_dir).expect("create config dir");
+        let cfg_path = cfg_dir.join("codex.toml");
+        std::fs::write(&cfg_path, rewritten).expect("write temp codex.toml");
+
+        let contract = RunContract::read(&cfg_path, &work).expect("read codex RunContract");
+        assert_eq!(
+            contract.box_directory(),
+            box_dir.as_path(),
+            "relocated codex.toml must lock temporary box_dir"
+        );
+        let (mut root, _lock) =
+            crate::record::layout::BoxRoot::lock_directory(contract.box_directory())
+                .expect("lock box");
+        root.settle_identity(None).expect("settle box identity");
+        let request = contract.into_request(&root).expect("build codex request");
+
+        let agent = request.record.agent.as_ref().expect("agent spec");
+        assert_eq!(agent.workspace.as_deref(), Some(workspace_dir.as_path()));
+        let agent_home_str = agent_home.to_string_lossy();
+        assert_eq!(
+            agent.env.get("HOME").map(String::as_str),
+            Some(agent_home_str.as_ref())
+        );
+
+        for (name, expected_cmd) in [
+            ("git", "/usr/bin/git"),
+            ("node", "/usr/local/bin/node"),
+            ("npm", "/usr/local/lib/node_modules/npm/bin/npm-cli.js"),
+            ("npx", "/usr/local/lib/node_modules/npm/bin/npx-cli.js"),
+        ] {
+            let spec = request
+                .record
+                .tool
+                .get(name)
+                .unwrap_or_else(|| panic!("missing [tool.{name}] in codex.toml"));
+            assert_eq!(spec.program(), expected_cmd);
+            assert!(
+                spec.filesystem.exec.is_empty(),
+                "[tool.{name}.filesystem] must not declare exec"
+            );
+            assert!(
+                spec.filesystem.read.contains(&workspace_dir),
+                "[tool.{name}.filesystem] must cover relocated workspace with read"
+            );
+            assert!(
+                spec.filesystem.write.contains(&workspace_dir),
+                "[tool.{name}.filesystem] must cover relocated workspace with write"
+            );
+            assert!(
+                !spec
+                    .filesystem
+                    .read
+                    .iter()
+                    .chain(spec.filesystem.write.iter())
+                    .any(|p| p == Path::new("/tmp")),
+                "[tool.{name}.filesystem] must not request forbidden /tmp root"
+            );
+            assert_eq!(
+                spec.env.get("HOME").map(String::as_str),
+                Some(agent_home_str.as_ref()),
+                "[tool.{name}.env] must use relocated HOME"
+            );
+        }
+
+        let serialized = request.record.to_toml().expect("serialize codex record");
+        assert_eq!(
+            Record::parse(&serialized, Path::new("record.toml")).expect("parse codex record"),
+            request.record
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openhands_codex_config_judges_leaf_tool_grants_and_startup_boundary() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use containment::Operation;
+
+        use crate::run::contain::boundary::{
+            ApprovedReach, Boundary, EgressMode, Launch, RuntimeReach, ShebangInterpreters, Site,
+        };
+        use crate::run::hosted::Attachment;
+
+        let codex_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/openhands/configs/codex.toml");
+        let dir = temp_root_for_grants();
+        let work = dir.path().canonicalize().expect("canonical tempdir");
+        let operator_home = work.join("operator");
+        let box_dir = work.join("codex-box");
+        let workspace_dir = work.join("workspace");
+        let agent_home = work.join("agent-home");
+        let cfg_dir = work.join("config");
+        let tools_root = work.join("tools");
+        for path in [
+            &operator_home,
+            &workspace_dir,
+            &agent_home,
+            &cfg_dir,
+            &tools_root.join("bin"),
+            &tools_root.join("lib/usr-lib"),
+            &tools_root.join("lib/node_modules/npm/bin"),
+            &tools_root.join("share/git-core"),
+            &tools_root.join("share/ca-certificates"),
+            &tools_root.join("etc/ssl"),
+            &tools_root.join("etc/ca-certificates"),
+        ] {
+            std::fs::create_dir_all(path).expect("create temp directory");
+        }
+
+        let create_exec = |path: &Path| {
+            std::fs::write(path, b"stub-executable\n").expect("write stub executable");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub executable");
+        };
+        let create_file = |path: &Path| {
+            std::fs::write(path, b"stub\n").expect("write stub file");
+        };
+
+        let harmless_bin = tools_root.join("bin/harmless-workload");
+        let git_bin = tools_root.join("bin/git");
+        let node_bin = tools_root.join("bin/node");
+        let env_bin = tools_root.join("bin/env");
+        let sh_bin = tools_root.join("bin/sh");
+        let npm_cli = tools_root.join("lib/node_modules/npm/bin/npm-cli.js");
+        let npx_cli = tools_root.join("lib/node_modules/npm/bin/npx-cli.js");
+        for bin in [
+            &harmless_bin,
+            &git_bin,
+            &node_bin,
+            &env_bin,
+            &sh_bin,
+            &npm_cli,
+            &npx_cli,
+        ] {
+            create_exec(bin);
+        }
+
+        let ld_cache = tools_root.join("etc/ld.so.cache");
+        let resolv_conf = tools_root.join("etc/resolv.conf");
+        let hosts = tools_root.join("etc/hosts");
+        let nsswitch = tools_root.join("etc/nsswitch.conf");
+        let passwd = tools_root.join("etc/passwd");
+        for file in [&ld_cache, &resolv_conf, &hosts, &nsswitch, &passwd] {
+            create_file(file);
+        }
+
+        let usr_lib = tools_root.join("lib/usr-lib");
+        let node_modules = tools_root.join("lib/node_modules");
+        let git_core = tools_root.join("share/git-core");
+        let share_ca = tools_root.join("share/ca-certificates");
+        let etc_ssl = tools_root.join("etc/ssl");
+        let etc_ca = tools_root.join("etc/ca-certificates");
+
+        let raw = std::fs::read_to_string(&codex_path).expect("read codex.toml");
+        let rewritten = replace_exact(
+            &raw,
+            "box_dir = \"/tmp/grimsel-box-state/oh-codex\"",
+            &format!("box_dir = {:?}", box_dir),
+            1,
+            "box_dir",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "command = [\n  \"/usr/local/bin/node\",\n  \"/usr/local/lib/node_modules/@agentclientprotocol/codex-acp/dist/index.js\",\n  \"-c\",\n  'sandbox_mode=\"danger-full-access\"',\n  \"-c\",\n  \"check_for_update_on_startup=false\",\n]",
+            &format!("command = [{:?}]", harmless_bin),
+            1,
+            "agent command",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "workspace = \"/workspace\"",
+            &format!("workspace = {:?}", workspace_dir),
+            1,
+            "agent workspace",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/workspace\"",
+            &format!("{:?}", workspace_dir),
+            8,
+            "tool workspace grants",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "HOME = \"/tmp/grimsel-agent-home\"",
+            &format!("HOME = {:?}", agent_home),
+            5,
+            "agent and tool HOME",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/usr/bin/git\"",
+            &format!("{:?}", git_bin),
+            1,
+            "git executable",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/usr/local/bin/node\"",
+            &format!("{:?}", node_bin),
+            4,
+            "node executable",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/usr/local/lib/node_modules/npm/bin/npm-cli.js\"",
+            &format!("{:?}", npm_cli),
+            1,
+            "npm entrypoint",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/usr/local/lib/node_modules/npm/bin/npx-cli.js\"",
+            &format!("{:?}", npx_cli),
+            1,
+            "npx entrypoint",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/usr/local/lib/node_modules\"",
+            &format!("{:?}", node_modules),
+            5,
+            "node_modules root",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/usr/share/git-core\"",
+            &format!("{:?}", git_core),
+            1,
+            "git-core root",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/usr/lib\"",
+            &format!("{:?}", usr_lib),
+            5,
+            "usr/lib root",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/etc/ssl\"",
+            &format!("{:?}", etc_ssl),
+            5,
+            "etc/ssl root",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/etc/ca-certificates\"",
+            &format!("{:?}", etc_ca),
+            5,
+            "etc/ca-certificates root",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/usr/share/ca-certificates\"",
+            &format!("{:?}", share_ca),
+            5,
+            "share/ca-certificates root",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/etc/ld.so.cache\"",
+            &format!("{:?}", ld_cache),
+            5,
+            "ld.so.cache file",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/etc/resolv.conf\"",
+            &format!("{:?}", resolv_conf),
+            5,
+            "resolv.conf file",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/etc/hosts\"",
+            &format!("{:?}", hosts),
+            5,
+            "hosts file",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/etc/nsswitch.conf\"",
+            &format!("{:?}", nsswitch),
+            5,
+            "nsswitch.conf file",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/etc/passwd\"",
+            &format!("{:?}", passwd),
+            5,
+            "passwd file",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/usr/bin/env\"",
+            &format!("{:?}", env_bin),
+            4,
+            "env executable",
+        );
+        let rewritten = replace_exact(
+            &rewritten,
+            "\"/usr/bin/sh\"",
+            &format!("{:?}", sh_bin),
+            4,
+            "sh executable",
+        );
+        assert!(
+            !rewritten
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .any(|line| {
+                    line.contains("/tmp/grimsel-agent-home")
+                        || line.contains("/tmp/grimsel-box-state")
+                }),
+            "active config lines must not reference container default temp paths"
+        );
+
+        let cfg_path = cfg_dir.join("codex.toml");
+        std::fs::write(&cfg_path, rewritten).expect("write temp startup codex.toml");
+
+        let contract = RunContract::read(&cfg_path, &work).expect("read startup codex RunContract");
+        assert_eq!(contract.box_directory(), box_dir.as_path());
+        let expected_home_entry = format!("HOME={}", agent_home.display());
+
+        crate::test_support::with_operator_home(&operator_home, || {
+            let mut root = crate::record::layout::BoxRoot::create_at(
+                contract.box_directory().to_path_buf(),
+                "oh-codex",
+            )
+            .expect("create startup box layout");
+            root.settle_identity(None)
+                .expect("settle startup box identity");
+            let request = contract
+                .into_request(&root)
+                .expect("build startup codex request");
+            for alias in root.all_aliases(&request.record.mcp) {
+                std::fs::write(&alias, []).expect("write alias placeholder");
+                std::fs::set_permissions(&alias, std::fs::Permissions::from_mode(0o500))
+                    .expect("chmod alias placeholder");
+            }
+            let _socket = std::os::unix::net::UnixListener::bind(root.broker_socket())
+                .expect("bind broker socket");
+
+            let attachment = Attachment {
+                proxy_port: 41080,
+                telemetry_port: 44318,
+                trust_bundle: None,
+                phantoms: Vec::new(),
+            };
+            let site = Site {
+                attachment: &attachment,
+                layout: &root,
+                stored: &request.record,
+                protected_sources: &[],
+            };
+
+            let approved = ApprovedReach::judge(&request.record, &[])
+                .expect("judge codex startup reach with temporary tool roots");
+
+            let agent_reach = approved.table("[agent]").expect("approved [agent]");
+            assert!(
+                !agent_reach
+                    .grants
+                    .iter()
+                    .any(|grant| grant.resolved == workspace_dir),
+                "[agent] must keep direct workspace access mediated"
+            );
+
+            let agent_spec = request.record.agent.as_ref().expect("agent spec");
+            let agent_boundary = Boundary::translate(
+                agent_spec,
+                Launch {
+                    table: "[agent]",
+                    trailing: &[],
+                    fallback_workspace: &workspace_dir,
+                    shebang_interpreters: ShebangInterpreters::Granted,
+                    runtime_reach: RuntimeReach::Agent,
+                    argument_zero: None,
+                    egress: EgressMode::for_spec(agent_spec),
+                    approved: Some(agent_reach),
+                },
+                &site,
+            )
+            .expect("translate [agent] startup boundary");
+            assert_eq!(agent_boundary.executable(), harmless_bin.as_path());
+            assert_eq!(agent_boundary.working_directory(), workspace_dir.as_path());
+            assert!(
+                agent_boundary.disclosure().contains(&expected_home_entry),
+                "agent disclosure must use temporary HOME: {}",
+                agent_boundary.disclosure()
+            );
+            assert!(
+                !agent_boundary
+                    .disclosure()
+                    .contains("/tmp/grimsel-agent-home")
+            );
+
+            for (name, expected_bin, expected_root) in [
+                ("git", &git_bin, &git_core),
+                ("node", &node_bin, &node_modules),
+                ("npm", &npm_cli, &node_modules),
+                ("npx", &npx_cli, &node_modules),
+            ] {
+                let table = format!("[tool.{name}]");
+                let reach = approved
+                    .table(&table)
+                    .unwrap_or_else(|| panic!("missing approved reach for {table}"));
+                assert!(
+                    reach.grants.iter().any(|grant| {
+                        grant.resolved == workspace_dir && grant.operation == Operation::Read
+                    }),
+                    "{table} must have approved Read grant on temp workspace"
+                );
+                assert!(
+                    reach.grants.iter().any(|grant| {
+                        grant.resolved == workspace_dir && grant.operation == Operation::Write
+                    }),
+                    "{table} must have approved Write grant on temp workspace"
+                );
+                assert!(
+                    reach.grants.iter().any(|grant| {
+                        grant.resolved == *expected_root && grant.operation == Operation::Read
+                    }),
+                    "{table} must have approved Read grant on temp tool root {}",
+                    expected_root.display()
+                );
+                assert!(
+                    !reach
+                        .grants
+                        .iter()
+                        .any(|grant| grant.resolved == Path::new("/tmp")),
+                    "{table} must never receive a /tmp grant"
+                );
+
+                let spec = request
+                    .record
+                    .tool
+                    .get(name)
+                    .unwrap_or_else(|| panic!("missing {table}"));
+                let tool_boundary = Boundary::translate(
+                    spec,
+                    Launch {
+                        table: &table,
+                        trailing: &[],
+                        fallback_workspace: &workspace_dir,
+                        shebang_interpreters: ShebangInterpreters::Granted,
+                        runtime_reach: RuntimeReach::Leaf,
+                        argument_zero: None,
+                        egress: EgressMode::for_spec(spec),
+                        approved: Some(reach),
+                    },
+                    &site,
+                )
+                .unwrap_or_else(|err| panic!("translate {table}: {err}"));
+                assert_eq!(tool_boundary.executable(), expected_bin.as_path());
+                assert!(
+                    tool_boundary.disclosure().contains(&expected_home_entry),
+                    "{table} disclosure must use temporary HOME: {}",
+                    tool_boundary.disclosure()
+                );
+                assert!(
+                    !tool_boundary
+                        .disclosure()
+                        .contains("/tmp/grimsel-agent-home")
+                );
+            }
+        });
+    }
 }

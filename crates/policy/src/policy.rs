@@ -919,8 +919,9 @@ impl PolicyEngine {
             && pair_operation == crate::FsOperation::Rename
         {
             let move_id = remote.next_request_id("move");
-            let source_meta =
-                remote::probe_file_meta(source.as_path(), false).map(|probed| probed.file_meta);
+            let (source_probed, source_sha256) =
+                remote::probe_file_meta_and_sha256(source.as_path(), false);
+            let source_meta = source_probed.map(|probed| probed.file_meta);
             let move_src = match remote::normalize_fs_path(&source.reported()) {
                 Ok(path) => path,
                 Err(reason) => {
@@ -1027,11 +1028,15 @@ impl PolicyEngine {
                 }
             };
 
-            // Leg 2: source fs:read (read_content) with source_meta
-            let source_read_envelope = source_meta.map(|meta| dbox_proto::RequestEnvelope {
-                file_meta: Some(meta),
-                ..Default::default()
-            });
+            // Leg 2: source fs:read (read_content) with source_meta and source_sha256
+            let source_read_envelope = {
+                let env = dbox_proto::RequestEnvelope {
+                    file_meta: source_meta,
+                    file_content_sha256: source_sha256,
+                    ..Default::default()
+                };
+                (!env.is_empty()).then_some(env)
+            };
             let source_read_id = match admit_leg(
                 false,
                 source,

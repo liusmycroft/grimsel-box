@@ -44,6 +44,9 @@ const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_IN_FLIGHT_REQUESTS: usize = 4096;
 const HEARTBEAT_MODE: &str = "grimsel-box";
 
+/// Maximum regular file size in bytes (4 MiB) streamed into `file_content_sha256` probes.
+pub(super) const MAX_HASHED_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Configuration for opening a [`PolicyEngine`](crate::PolicyEngine) backed by a remote
 /// `grimsel` (`dbox-server`) PDP.
 #[derive(Clone)]
@@ -124,6 +127,7 @@ struct InFlightRequest {
     host_path: Option<PathBuf>,
     reported_path: Option<String>,
     file_meta: Option<FileObjectMeta>,
+    file_content_sha256: Option<String>,
     pre_nlink: Option<u64>,
     is_dir: bool,
     move_envelope: Option<RequestEnvelope>,
@@ -461,14 +465,17 @@ impl RemoteAuthority {
         };
 
         let remote_request_id = self.client.next_request_id(&self.identity.agent_id);
-        let (event, mut in_flight, derived_envelope) =
-            match self.build_request_event(request, &remote_request_id) {
-                Ok(built) => built,
-                Err(reason) => {
-                    diagnostics::diag!(P0202, "invalid remote request path: {reason}; denying");
-                    return (Decision::internal_fault(), None, None);
-                }
-            };
+        let (event, mut in_flight, derived_envelope) = match self.build_request_event(
+            request,
+            &remote_request_id,
+            override_envelope.is_none(),
+        ) {
+            Ok(built) => built,
+            Err(reason) => {
+                diagnostics::diag!(P0202, "invalid remote request path: {reason}; denying");
+                return (Decision::internal_fault(), None, None);
+            }
+        };
         if let Some(ref mut entry) = in_flight {
             entry.linked_source_move_id = linked_source_move_id;
         }
@@ -482,6 +489,7 @@ impl RemoteAuthority {
                     } else if explicit.file_meta.is_some() {
                         entry.file_meta = explicit.file_meta;
                     }
+                    entry.file_content_sha256 = explicit.file_content_sha256.clone();
                 }
                 Some(explicit)
             }
@@ -1067,6 +1075,7 @@ impl RemoteAuthority {
         &self,
         request: &Request<'_>,
         request_id: &str,
+        hash_read_content: bool,
     ) -> Result<
         (
             dbox_proto::Event,
@@ -1082,7 +1091,12 @@ impl RemoteAuthority {
             Request::Fs { path, operation } => {
                 let normalized = normalize_fs_path(&path.reported())?;
                 let follow = should_follow_symlinks(*operation);
-                let probed = probe_file_meta(path.as_path(), follow);
+                let (probed, file_content_sha256) =
+                    if hash_read_content && matches!(operation, FsOperation::ReadContent) {
+                        probe_file_meta_and_sha256(path.as_path(), follow)
+                    } else {
+                        (probe_file_meta(path.as_path(), follow), None)
+                    };
                 let file_meta = probed.map(|meta| meta.file_meta);
                 let pre_nlink =
                     matches!(operation, FsOperation::RemoveFile | FsOperation::RemoveDir)
@@ -1093,17 +1107,20 @@ impl RemoteAuthority {
                     host_path: Some(path.as_path().to_path_buf()),
                     reported_path: Some(normalized.clone()),
                     file_meta,
+                    file_content_sha256: file_content_sha256.clone(),
                     pre_nlink,
                     is_dir: matches!(operation, FsOperation::RemoveDir)
                         || probed.is_some_and(|meta| meta.is_dir),
                     move_envelope: None,
                     linked_source_move_id: None,
                 });
-                if let Some(meta) = file_meta {
-                    envelope = Some(RequestEnvelope {
-                        file_meta: Some(meta),
-                        ..Default::default()
-                    });
+                let derived = RequestEnvelope {
+                    file_meta,
+                    file_content_sha256,
+                    ..Default::default()
+                };
+                if !derived.is_empty() {
+                    envelope = Some(derived);
                 }
 
                 (
@@ -1266,9 +1283,19 @@ impl RemoteAuthority {
                 if envelope.file_meta.is_none() {
                     envelope.file_meta = in_flight.and_then(|entry| entry.file_meta);
                 }
+                if matches!(operation, FsOperation::ReadContent) {
+                    apply_read_content_outcome(
+                        &mut envelope,
+                        *result,
+                        in_flight,
+                        should_follow_symlinks(*operation),
+                    );
+                }
 
-                // Re-probe host path after write/create/chmod/symlink (or rename when source meta
-                // was absent) so newly created files get their real (dev, inode) migrated in IFC.
+                // Re-probe host path at outcome-recording time for mutating operations (or rename
+                // when source metadata was absent) so newly created files record their current
+                // `(dev, inode)`. Completed content writes read metadata and up to
+                // `MAX_HASHED_FILE_BYTES` of content from one reopened probe descriptor.
                 if result.response_result().is_some()
                     && let Some(host_path) = in_flight.and_then(|entry| entry.host_path.as_deref())
                 {
@@ -1282,17 +1309,22 @@ impl RemoteAuthority {
                     };
                     if should_reprobe {
                         let follow = should_follow_symlinks(*operation);
-                        let fresh_meta = probe_file_meta(host_path, follow)
-                            .or_else(|| {
-                                if follow {
-                                    probe_file_meta(host_path, false)
-                                } else {
-                                    None
-                                }
-                            })
-                            .map(|meta| meta.file_meta);
-                        if fresh_meta.is_some() {
-                            envelope.file_meta = fresh_meta;
+                        if matches!(operation, FsOperation::WriteContent)
+                            && matches!(result, FsResult::Completed)
+                        {
+                            let (probed, fresh_sha256) =
+                                probe_file_meta_and_sha256(host_path, follow);
+                            if let Some(fresh_meta) = fallback_file_meta(probed, host_path, follow)
+                            {
+                                envelope.file_meta = Some(fresh_meta);
+                            }
+                            envelope.file_content_sha256 = probed.and(fresh_sha256);
+                        } else if let Some(fresh_meta) = fallback_file_meta(
+                            probe_file_meta(host_path, follow),
+                            host_path,
+                            follow,
+                        ) {
+                            envelope.file_meta = Some(fresh_meta);
                         }
                     }
                 }
@@ -1586,6 +1618,147 @@ pub(super) fn probe_file_meta(path: &Path, follow_symlinks: bool) -> Option<Prob
     {
         let _ = (path, follow_symlinks);
         None
+    }
+}
+
+/// Returns the probed file identity, falling back to `lstat` when symlink traversal found no target.
+fn fallback_file_meta(
+    probed: Option<ProbedFileMeta>,
+    path: &Path,
+    follow_symlinks: bool,
+) -> Option<FileObjectMeta> {
+    probed
+        .or_else(|| {
+            follow_symlinks
+                .then(|| probe_file_meta(path, false))
+                .flatten()
+        })
+        .map(|meta| meta.file_meta)
+}
+
+/// Verifies a post-read host probe against the decide-time `(file_meta, file_content_sha256)` pair and marks unverified reads fail-closed.
+fn apply_read_content_outcome(
+    envelope: &mut RequestEnvelope,
+    result: FsResult,
+    in_flight: Option<&InFlightRequest>,
+    follow_symlinks: bool,
+) {
+    envelope.file_content_sha256 = None;
+    match result {
+        FsResult::Completed => {
+            let decide_snapshot = in_flight.and_then(|entry| {
+                let host_path = entry.host_path.as_deref()?;
+                let decide_meta = entry.file_meta?;
+                let decide_sha = entry.file_content_sha256.as_deref()?;
+                Some((host_path, decide_meta, decide_sha))
+            });
+            if let Some((host_path, decide_meta, decide_sha)) = decide_snapshot {
+                let (post_probed, post_sha) =
+                    probe_file_meta_and_sha256(host_path, follow_symlinks);
+                let post_meta = post_probed.map(|meta| meta.file_meta);
+                match (post_meta, post_sha) {
+                    (Some(meta), Some(sha)) if meta == decide_meta && sha == decide_sha => {
+                        envelope.file_meta = Some(meta);
+                        envelope.file_content_sha256 = Some(sha);
+                    }
+                    (Some(meta), _) => {
+                        envelope.file_meta = Some(meta);
+                        envelope.file_hash_drift_unverifiable = true;
+                    }
+                    _ => {
+                        envelope.file_hash_drift_unverifiable = true;
+                    }
+                }
+            } else {
+                envelope.file_hash_drift_unverifiable = true;
+            }
+        }
+        FsResult::DescriptorIssued | FsResult::Indeterminate => {
+            envelope.file_hash_drift_unverifiable = true;
+        }
+        FsResult::Failed => {}
+    }
+}
+
+/// Streams up to `MAX_HASHED_FILE_BYTES + 1` bytes from a regular file descriptor into a lowercase hex SHA-256 digest, returning `None` when the cap is exceeded or reading fails.
+#[cfg(unix)]
+fn hash_regular_file_stream(file: &mut std::fs::File) -> Option<String> {
+    use std::io::Read as _;
+
+    const STREAM_BUF_BYTES: usize = 8 * 1024;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let rustls::SupportedCipherSuite::Tls13(suite) =
+        rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+    else {
+        unreachable!("TLS13_AES_128_GCM_SHA256 is always a TLS 1.3 suite");
+    };
+    let mut ctx = suite.common.hash_provider.start();
+    let mut buf = [0u8; STREAM_BUF_BYTES];
+    let mut total: u64 = 0;
+    let mut limited = file.take(MAX_HASHED_FILE_BYTES + 1);
+    loop {
+        let n = match limited.read(&mut buf) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        if n == 0 {
+            break;
+        }
+        total = total.checked_add(n as u64)?;
+        if total > MAX_HASHED_FILE_BYTES {
+            return None;
+        }
+        ctx.update(&buf[..n]);
+    }
+    let digest = ctx.finish();
+    let mut hex_out = String::with_capacity(digest.as_ref().len() * 2);
+    for &byte in digest.as_ref() {
+        hex_out.push(HEX[(byte >> 4) as usize] as char);
+        hex_out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Some(hex_out)
+}
+
+/// Opens `path` at observation time with `O_NONBLOCK` (plus `O_NOFOLLOW` when `!follow_symlinks`) to read `fstat` identity metadata and, for regular files within `MAX_HASHED_FILE_BYTES`, a streamed SHA-256 digest from that probe descriptor.
+pub(super) fn probe_file_meta_and_sha256(
+    path: &Path,
+    follow_symlinks: bool,
+) -> (Option<ProbedFileMeta>, Option<String>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+        let mut flags = libc::O_NONBLOCK;
+        if !follow_symlinks {
+            flags |= libc::O_NOFOLLOW;
+        }
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+        else {
+            return (probe_file_meta(path, follow_symlinks), None);
+        };
+        let Ok(meta) = file.metadata() else {
+            return (probe_file_meta(path, follow_symlinks), None);
+        };
+        let probed = ProbedFileMeta {
+            file_meta: FileObjectMeta::new(meta.dev(), meta.ino(), 0),
+            nlink: meta.nlink(),
+            is_dir: meta.is_dir(),
+        };
+        if !meta.is_file() || meta.len() > MAX_HASHED_FILE_BYTES {
+            return (Some(probed), None);
+        }
+        let sha256 = hash_regular_file_stream(&mut file);
+        (Some(probed), sha256)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, follow_symlinks);
+        (None, None)
     }
 }
 
@@ -2838,6 +3011,7 @@ pub(crate) mod tests {
             host_path: Some(PathBuf::from(format!("/tmp/{name}"))),
             reported_path: Some(format!("~/{name}")),
             file_meta: None,
+            file_content_sha256: None,
             pre_nlink: None,
             is_dir: false,
             move_envelope: None,
@@ -4279,5 +4453,1123 @@ pub(crate) mod tests {
             }),
             "annotation drift must trigger PUT with expected_generation=12"
         );
+    }
+
+    #[test]
+    fn remote_read_content_populates_file_meta_and_sha256_and_skips_non_regular_or_oversized() {
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-sha-read", "team-sec");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let governed = GovernedBox::assigned("box-sha-read");
+        let principal = Principal::agent();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Regular file -> exact lowercase 64-hex SHA-256 + matching file_meta.
+        let regular_path = dir.path().join("report.txt");
+        let payload = b"endorsed-release-artifact\n";
+        std::fs::write(&regular_path, payload).expect("write regular file");
+        let expected_sha = dbox_proto::sha256_hex(payload);
+        assert_eq!(expected_sha.len(), 64);
+        assert!(
+            expected_sha
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        let expected_meta = probe_file_meta(&regular_path, true)
+            .expect("probe regular file")
+            .file_meta;
+        let regular_approved = ApprovedPath::under_home(regular_path.clone(), Some(dir.path()));
+
+        let (decision, read_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &regular_approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+        engine
+            .record(
+                &governed,
+                &principal,
+                &read_id.expect("read req id"),
+                &Outcome::Fs {
+                    path: Path::new("~/report.txt"),
+                    operation: FsOperation::ReadContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record read");
+
+        // 2. Empty regular file -> hashes cleanly to SHA-256 of empty bytes.
+        let empty_path = dir.path().join("empty.txt");
+        std::fs::write(&empty_path, b"").expect("write empty file");
+        let empty_sha = dbox_proto::sha256_hex(b"");
+        let empty_approved = ApprovedPath::under_home(empty_path.clone(), Some(dir.path()));
+        let (decision, _) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &empty_approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+
+        // 3. Exact 4 MiB boundary regular file -> still hashed.
+        let boundary_path = dir.path().join("exact_4mib.bin");
+        let boundary_bytes = vec![0x5au8; MAX_HASHED_FILE_BYTES as usize];
+        std::fs::write(&boundary_path, &boundary_bytes).expect("write 4 MiB file");
+        let boundary_sha = dbox_proto::sha256_hex(&boundary_bytes);
+        let boundary_approved = ApprovedPath::under_home(boundary_path.clone(), Some(dir.path()));
+        let (decision, _) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &boundary_approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+
+        // 4. Oversized file (> 4 MiB) -> preserves file_meta, skips file_content_sha256.
+        let oversized_path = dir.path().join("oversized.bin");
+        {
+            let f = std::fs::File::create(&oversized_path).expect("create oversized");
+            f.set_len(MAX_HASHED_FILE_BYTES + 1)
+                .expect("set oversized length");
+        }
+        let oversized_meta = probe_file_meta(&oversized_path, true)
+            .expect("probe oversized")
+            .file_meta;
+        let oversized_approved = ApprovedPath::under_home(oversized_path.clone(), Some(dir.path()));
+        let (decision, _) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &oversized_approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+
+        // 5. Directory -> preserves file_meta, skips file_content_sha256.
+        let sub_dir = dir.path().join("folder");
+        std::fs::create_dir(&sub_dir).expect("create dir");
+        let sub_dir_approved = ApprovedPath::under_home(sub_dir.clone(), Some(dir.path()));
+        let (decision, _) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &sub_dir_approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+
+        // 6. Metadata-only operations (ReadMetadata, Enumerate) NEVER hash file contents.
+        for op in [FsOperation::ReadMetadata, FsOperation::Enumerate] {
+            let (decision, _) = engine.decide(
+                &governed,
+                &principal,
+                &Request::Fs {
+                    path: &regular_approved,
+                    operation: op,
+                },
+            );
+            assert!(decision.is_allow());
+        }
+
+        // 7. Missing file -> graceful (None, None) without panic or error.
+        let missing_approved =
+            ApprovedPath::under_home(dir.path().join("missing.txt"), Some(dir.path()));
+        let (decision, _) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &missing_approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+
+        // 8. Unix FIFO (named pipe) -> non-blocking open + fstat check returns without hanging.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            let fifo_path = dir.path().join("nonblock.fifo");
+            let c_path = CString::new(fifo_path.as_os_str().as_bytes()).expect("fifo cstring");
+            // SAFETY: `c_path` is a valid NUL-terminated path string.
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed");
+            let (fifo_probed, fifo_sha) = probe_file_meta_and_sha256(&fifo_path, true);
+            assert!(fifo_probed.is_some(), "fifo should still report file_meta");
+            assert!(fifo_sha.is_none(), "fifo must never be hashed");
+
+            // Symlink with follow_symlinks=false must respect O_NOFOLLOW and skip hashing.
+            let link_path = dir.path().join("report.link");
+            std::os::unix::fs::symlink(&regular_path, &link_path).expect("symlink");
+            let (nofollow_probed, nofollow_sha) = probe_file_meta_and_sha256(&link_path, false);
+            assert!(nofollow_probed.is_some());
+            assert!(nofollow_sha.is_none(), "nofollow symlink must skip hashing");
+            let (follow_probed, follow_sha) = probe_file_meta_and_sha256(&link_path, true);
+            assert_eq!(
+                follow_probed.map(|m| m.file_meta.inode),
+                Some(expected_meta.inode)
+            );
+            assert_eq!(follow_sha.as_deref(), Some(expected_sha.as_str()));
+        }
+
+        engine.shutdown_remote();
+
+        let seen = grimsel.requests();
+        let find_decide = |path: &str, op: &str| {
+            seen.iter()
+                .find(|(line, body)| {
+                    line.starts_with("POST /v1/decide")
+                        && dbox_proto::event_from_json(&body["event"], 0)
+                            .ok()
+                            .is_some_and(|ev| {
+                                ev.field_path(&["input".into(), "path".into()])
+                                    == Some(&Value::String(path.to_string()))
+                                    && matches!(
+                                        ev.field_path(&["input".into(), "operation".into()]),
+                                        Some(Value::Entity { id, .. }) if id == op
+                                    )
+                            })
+                })
+                .map(|(_, body)| body)
+                .unwrap_or_else(|| panic!("missing decide for {path} ({op})"))
+        };
+
+        let regular_decide = find_decide("~/report.txt", "read_content");
+        assert_eq!(
+            regular_decide["envelope"]["file_meta"]["dev"],
+            expected_meta.dev
+        );
+        assert_eq!(
+            regular_decide["envelope"]["file_meta"]["inode"],
+            expected_meta.inode
+        );
+        assert_eq!(
+            regular_decide["envelope"]["file_content_sha256"],
+            expected_sha
+        );
+
+        let regular_record = seen
+            .iter()
+            .find(|(line, _)| line.starts_with("POST /v1/record"))
+            .expect("read record");
+        assert_eq!(
+            regular_record.1["envelope"]["file_content_sha256"],
+            expected_sha
+        );
+        assert!(
+            regular_record.1["envelope"]["file_hash_drift_unverifiable"].is_null(),
+            "stable completed read must leave file_hash_drift_unverifiable false"
+        );
+
+        let empty_decide = find_decide("~/empty.txt", "read_content");
+        assert_eq!(empty_decide["envelope"]["file_content_sha256"], empty_sha);
+
+        let boundary_decide = find_decide("~/exact_4mib.bin", "read_content");
+        assert_eq!(
+            boundary_decide["envelope"]["file_content_sha256"],
+            boundary_sha
+        );
+
+        let oversized_decide = find_decide("~/oversized.bin", "read_content");
+        assert_eq!(
+            oversized_decide["envelope"]["file_meta"]["inode"],
+            oversized_meta.inode
+        );
+        assert!(oversized_decide["envelope"]["file_content_sha256"].is_null());
+
+        let dir_decide = find_decide("~/folder", "read_content");
+        assert!(!dir_decide["envelope"]["file_meta"].is_null());
+        assert!(dir_decide["envelope"]["file_content_sha256"].is_null());
+
+        for op in ["read_metadata", "enumerate"] {
+            let meta_decide = find_decide("~/report.txt", op);
+            assert_eq!(
+                meta_decide["envelope"]["file_meta"]["inode"],
+                expected_meta.inode
+            );
+            assert!(
+                meta_decide["envelope"]["file_content_sha256"].is_null(),
+                "{op} must not attach file_content_sha256"
+            );
+        }
+
+        let missing_decide = find_decide("~/missing.txt", "read_content");
+        assert!(
+            missing_decide.get("envelope").is_none()
+                || missing_decide["envelope"]["file_content_sha256"].is_null()
+        );
+    }
+
+    #[test]
+    fn remote_write_content_hashes_only_completed_content_writes_and_skips_errors_or_metadata_ops()
+    {
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-sha-write", "team-sec");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let governed = GovernedBox::assigned("box-sha-write");
+        let principal = Principal::agent();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("artifact.txt");
+        let old_bytes = b"initial-unendorsed-draft";
+        std::fs::write(&target, old_bytes).expect("write initial");
+        let target_approved = ApprovedPath::under_home(target.clone(), Some(dir.path()));
+
+        // 1. WriteContent decide must NOT hash pre-existing contents; Completed record MUST
+        //    re-probe fresh file_meta + exact new file_content_sha256.
+        let (decision, write_ok_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &target_approved,
+                operation: FsOperation::WriteContent,
+            },
+        );
+        assert!(decision.is_allow());
+        let write_ok_id = write_ok_id.expect("write ok id");
+
+        let new_bytes = b"final-sanitized-output-v2";
+        std::fs::write(&target, new_bytes).expect("overwrite artifact");
+        let expected_meta = probe_file_meta(&target, true)
+            .expect("probe written")
+            .file_meta;
+        let expected_sha = dbox_proto::sha256_hex(new_bytes);
+
+        engine
+            .record(
+                &governed,
+                &principal,
+                &write_ok_id,
+                &Outcome::Fs {
+                    path: Path::new("~/artifact.txt"),
+                    operation: FsOperation::WriteContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record completed write");
+
+        // 2. WriteContent with Failed (KIND_ERROR), Indeterminate, and DescriptorIssued MUST NOT
+        //    attach file_content_sha256.
+        for (idx, result) in [
+            FsResult::Failed,
+            FsResult::Indeterminate,
+            FsResult::DescriptorIssued,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("non_completed_{idx}.txt");
+            let file_path = dir.path().join(&name);
+            std::fs::write(&file_path, format!("payload-{idx}")).expect("write non-completed");
+            let approved = ApprovedPath::under_home(file_path, Some(dir.path()));
+            let (d, req_id) = engine.decide(
+                &governed,
+                &principal,
+                &Request::Fs {
+                    path: &approved,
+                    operation: FsOperation::WriteContent,
+                },
+            );
+            assert!(d.is_allow());
+            engine
+                .record(
+                    &governed,
+                    &principal,
+                    &req_id.expect("req id"),
+                    &Outcome::Fs {
+                        path: Path::new(&format!("~/{name}")),
+                        operation: FsOperation::WriteContent,
+                        result,
+                    },
+                )
+                .expect("record non-completed write");
+        }
+
+        // 3. Metadata-only writes (CreateDir, SetPermissions, Symlink) MUST NOT attach sha256.
+        let created_dir = dir.path().join("new_dir");
+        let created_dir_approved = ApprovedPath::under_home(created_dir.clone(), Some(dir.path()));
+        let (_, mkdir_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &created_dir_approved,
+                operation: FsOperation::CreateDir,
+            },
+        );
+        std::fs::create_dir(&created_dir).expect("mkdir");
+        engine
+            .record(
+                &governed,
+                &principal,
+                &mkdir_id.expect("mkdir id"),
+                &Outcome::Fs {
+                    path: Path::new("~/new_dir"),
+                    operation: FsOperation::CreateDir,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record mkdir");
+
+        let (_, chmod_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &target_approved,
+                operation: FsOperation::SetPermissions,
+            },
+        );
+        engine
+            .record(
+                &governed,
+                &principal,
+                &chmod_id.expect("chmod id"),
+                &Outcome::Fs {
+                    path: Path::new("~/artifact.txt"),
+                    operation: FsOperation::SetPermissions,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record chmod");
+
+        let link_dst = dir.path().join("artifact_link.txt");
+        let link_approved = ApprovedPath::under_home(link_dst.clone(), Some(dir.path()));
+        let (_, symlink_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &link_approved,
+                operation: FsOperation::Symlink,
+            },
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link_dst).expect("create symlink");
+        engine
+            .record(
+                &governed,
+                &principal,
+                &symlink_id.expect("symlink id"),
+                &Outcome::Fs {
+                    path: Path::new("~/artifact_link.txt"),
+                    operation: FsOperation::Symlink,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record symlink");
+
+        engine.shutdown_remote();
+
+        let seen = grimsel.requests();
+        // Pre-decide WriteContent on existing ~/artifact.txt must not carry file_content_sha256.
+        let write_decide = seen
+            .iter()
+            .find(|(line, body)| {
+                line.starts_with("POST /v1/decide")
+                    && dbox_proto::event_from_json(&body["event"], 0)
+                        .ok()
+                        .is_some_and(|ev| {
+                            ev.action() == "fs:write"
+                                && ev.field_path(&["input".into(), "path".into()])
+                                    == Some(&Value::String("~/artifact.txt".to_string()))
+                                && matches!(
+                                    ev.field_path(&["input".into(), "operation".into()]),
+                                    Some(Value::Entity { id, .. }) if id == "write_content"
+                                )
+                        })
+            })
+            .expect("write decide");
+        assert!(write_decide.1["envelope"]["file_content_sha256"].is_null());
+
+        let records: Vec<_> = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /v1/record"))
+            .map(|(_, body)| body)
+            .collect();
+        let find_record = |path: &str, op: &str| {
+            records
+                .iter()
+                .copied()
+                .find(|body| {
+                    dbox_proto::event_from_json(&body["event"], 0)
+                        .ok()
+                        .is_some_and(|ev| {
+                            ev.field_path(&["input".into(), "path".into()])
+                                == Some(&Value::String(path.to_string()))
+                                && matches!(
+                                    ev.field_path(&["input".into(), "operation".into()]),
+                                    Some(Value::Entity { id, .. }) if id == op
+                                )
+                        })
+                })
+                .unwrap_or_else(|| panic!("missing record for {path} ({op})"))
+        };
+
+        // Completed WriteContent carries fresh file_meta + exact new SHA-256.
+        let completed_write = find_record("~/artifact.txt", "write_content");
+        assert_eq!(completed_write["event"]["kind"], "response");
+        assert_eq!(
+            completed_write["envelope"]["file_meta"]["dev"],
+            expected_meta.dev
+        );
+        assert_eq!(
+            completed_write["envelope"]["file_meta"]["inode"],
+            expected_meta.inode
+        );
+        assert_eq!(
+            completed_write["envelope"]["file_content_sha256"],
+            expected_sha
+        );
+
+        // Failed / Indeterminate / DescriptorIssued writes must never carry file_content_sha256.
+        for (idx, expected_kind) in [
+            (0usize, "error"),
+            (1usize, "response"),
+            (2usize, "response"),
+        ] {
+            let rec = find_record(&format!("~/non_completed_{idx}.txt"), "write_content");
+            assert_eq!(rec["event"]["kind"], expected_kind);
+            assert!(
+                rec.get("envelope").is_none() || rec["envelope"]["file_content_sha256"].is_null(),
+                "non-completed write #{idx} must not attach file_content_sha256: {rec}"
+            );
+        }
+
+        // Metadata-only writes must never carry file_content_sha256.
+        for (path, op) in [
+            ("~/new_dir", "create_dir"),
+            ("~/artifact.txt", "set_permissions"),
+            ("~/artifact_link.txt", "symlink"),
+        ] {
+            let rec = find_record(path, op);
+            assert!(
+                rec.get("envelope").is_none() || rec["envelope"]["file_content_sha256"].is_null(),
+                "{op} on {path} must not attach file_content_sha256: {rec}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_write_endorse_and_read_flow_matches_content_sha256_and_detects_drift() {
+        let endorsed_sha = Arc::new(Mutex::new(None::<String>));
+        let endorsed_bg = Arc::clone(&endorsed_sha);
+        let grimsel = MockGrimsel::start(move |line, body| {
+            if line.starts_with("POST /v1/agents/heartbeat") {
+                (
+                    "200 OK",
+                    r#"{"ok":true,"server_ts_ns":1,"current_generation":1}"#.to_string(),
+                )
+            } else if line.starts_with("POST /v1/record") {
+                // Simulate reviewer endorsing the exact file_content_sha256 recorded on write completion.
+                if body["event"]["action"]["id"] == "fs:write"
+                    && body["event"]["kind"] == "response"
+                    && let Some(sha) = body["envelope"]["file_content_sha256"].as_str()
+                {
+                    *endorsed_bg.lock().expect("lock") = Some(sha.to_string());
+                }
+                ("200 OK", RECORDED_BODY.to_string())
+            } else if line.starts_with("POST /v1/decide") {
+                if body["event"]["action"]["id"] == "fs:read" {
+                    let expected = endorsed_bg.lock().expect("lock").clone();
+                    let actual = body["envelope"]["file_content_sha256"]
+                        .as_str()
+                        .map(str::to_string);
+                    if expected.is_some() && expected == actual {
+                        ("200 OK", ALLOW_BODY.to_string())
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"decision":"deny","ts_ns":2,"request_id":"r","generation":1,"policy_hash":"h","determining_policies":[{"id":"ifc_endorsement_required","revision":"1"}]}"#.to_string(),
+                        )
+                    }
+                } else {
+                    ("200 OK", ALLOW_BODY.to_string())
+                }
+            } else {
+                ("404 Not Found", "{}".to_string())
+            }
+        });
+
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-endorse", "team-sec");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let governed = GovernedBox::assigned("box-endorse");
+        let principal = Principal::agent();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("reviewed.txt");
+        let approved = ApprovedPath::under_home(target.clone(), Some(dir.path()));
+
+        // Step 1: Write file and record Completed -> server captures file_content_sha256.
+        let (write_decision, write_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &approved,
+                operation: FsOperation::WriteContent,
+            },
+        );
+        assert!(write_decision.is_allow());
+        std::fs::write(&target, b"clean-reviewed-bytes").expect("write reviewed");
+        engine
+            .record(
+                &governed,
+                &principal,
+                &write_id.expect("write id"),
+                &Outcome::Fs {
+                    path: Path::new("~/reviewed.txt"),
+                    operation: FsOperation::WriteContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record write");
+
+        // Step 2: Reading the unmodified file sends the matching SHA-256 -> allowed.
+        let (read_ok, _) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(read_ok.is_allow(), "matching endorsed hash must be allowed");
+
+        // Step 3: Tampering with the file on disk changes SHA-256 -> denied on read.
+        std::fs::write(&target, b"tampered-bytes").expect("tamper file");
+        let (read_tampered, _) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(
+            matches!(
+                read_tampered,
+                Decision::Deny {
+                    reason: DenyReason::Forbidden,
+                    ..
+                }
+            ),
+            "tampered content hash must be rejected, got {read_tampered:?}"
+        );
+
+        engine.shutdown_remote();
+    }
+
+    #[test]
+    fn remote_read_content_outcome_verifies_post_read_snapshot_and_flags_drift_fail_closed() {
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-read-drift", "team-sec");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let governed = GovernedBox::assigned("box-read-drift");
+        let principal = Principal::agent();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Stable completed read preserves verified (file_meta, file_content_sha256) with
+        //    file_hash_drift_unverifiable == false.
+        let stable_path = dir.path().join("stable.txt");
+        let stable_bytes = b"unchanged-endorsed-content";
+        std::fs::write(&stable_path, stable_bytes).expect("write stable");
+        let stable_meta = probe_file_meta(&stable_path, true)
+            .expect("probe stable")
+            .file_meta;
+        let stable_sha = dbox_proto::sha256_hex(stable_bytes);
+        let stable_approved = ApprovedPath::under_home(stable_path.clone(), Some(dir.path()));
+        let (decision, stable_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &stable_approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+        engine
+            .record(
+                &governed,
+                &principal,
+                &stable_id.expect("stable id"),
+                &Outcome::Fs {
+                    path: Path::new("~/stable.txt"),
+                    operation: FsOperation::ReadContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record stable read");
+
+        // 2. Same-request in-place content modification between decide and Completed outcome
+        //    omits file_content_sha256 and marks file_hash_drift_unverifiable = true.
+        let modified_path = dir.path().join("modified.txt");
+        std::fs::write(&modified_path, b"before-read-bytes").expect("write before");
+        let modified_approved = ApprovedPath::under_home(modified_path.clone(), Some(dir.path()));
+        let (decision, modified_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &modified_approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+        std::fs::write(&modified_path, b"mutated-mid-read-bytes").expect("mutate mid-read");
+        engine
+            .record(
+                &governed,
+                &principal,
+                &modified_id.expect("modified id"),
+                &Outcome::Fs {
+                    path: Path::new("~/modified.txt"),
+                    operation: FsOperation::ReadContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record modified read");
+
+        // 3. Same-request atomic inode replacement (even with identical bytes) marks drift
+        //    unverifiable and omits file_content_sha256.
+        let replaced_path = dir.path().join("replaced.txt");
+        let replacement_tmp = dir.path().join("replaced.tmp");
+        std::fs::write(&replaced_path, b"same-bytes-new-inode").expect("write original");
+        let original_meta = probe_file_meta(&replaced_path, true)
+            .expect("probe original")
+            .file_meta;
+        let replaced_approved = ApprovedPath::under_home(replaced_path.clone(), Some(dir.path()));
+        let (decision, replaced_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &replaced_approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+        std::fs::write(&replacement_tmp, b"same-bytes-new-inode").expect("write replacement");
+        std::fs::rename(&replacement_tmp, &replaced_path).expect("atomic replace");
+        let replaced_meta = probe_file_meta(&replaced_path, true)
+            .expect("probe replaced")
+            .file_meta;
+        assert_ne!(original_meta.inode, replaced_meta.inode);
+        engine
+            .record(
+                &governed,
+                &principal,
+                &replaced_id.expect("replaced id"),
+                &Outcome::Fs {
+                    path: Path::new("~/replaced.txt"),
+                    operation: FsOperation::ReadContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record replaced read");
+
+        // 4. Same-request growth past 4 MiB between decide and Completed outcome omits
+        //    file_content_sha256 and sets file_hash_drift_unverifiable = true.
+        let grown_path = dir.path().join("grown.bin");
+        std::fs::write(&grown_path, b"small-at-decide").expect("write small");
+        let grown_approved = ApprovedPath::under_home(grown_path.clone(), Some(dir.path()));
+        let (decision, grown_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &grown_approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&grown_path)
+                .expect("open grown");
+            file.set_len(MAX_HASHED_FILE_BYTES + 1)
+                .expect("grow past 4 MiB");
+        }
+        engine
+            .record(
+                &governed,
+                &principal,
+                &grown_id.expect("grown id"),
+                &Outcome::Fs {
+                    path: Path::new("~/grown.bin"),
+                    operation: FsOperation::ReadContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record grown read");
+
+        // 5. ReadContent with DescriptorIssued cannot verify bytes read later via the descriptor,
+        //    so it omits file_content_sha256 and sets file_hash_drift_unverifiable = true.
+        let desc_path = dir.path().join("descriptor.txt");
+        std::fs::write(&desc_path, b"deferred-read-bytes").expect("write desc");
+        let desc_approved = ApprovedPath::under_home(desc_path.clone(), Some(dir.path()));
+        let (decision, desc_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &desc_approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+        engine
+            .record(
+                &governed,
+                &principal,
+                &desc_id.expect("desc id"),
+                &Outcome::Fs {
+                    path: Path::new("~/descriptor.txt"),
+                    operation: FsOperation::ReadContent,
+                    result: FsResult::DescriptorIssued,
+                },
+            )
+            .expect("record descriptor issued read");
+
+        // 6. ReadContent with Failed reports KIND_ERROR without hash or drift flag.
+        let (decision, failed_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &stable_approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+        engine
+            .record(
+                &governed,
+                &principal,
+                &failed_id.expect("failed id"),
+                &Outcome::Fs {
+                    path: Path::new("~/stable.txt"),
+                    operation: FsOperation::ReadContent,
+                    result: FsResult::Failed,
+                },
+            )
+            .expect("record failed read");
+
+        // 7. ReadContent with Indeterminate omits hash and sets file_hash_drift_unverifiable = true.
+        let indet_path = dir.path().join("indet.txt");
+        std::fs::write(&indet_path, b"indeterminate-read").expect("write indet");
+        let indet_approved = ApprovedPath::under_home(indet_path, Some(dir.path()));
+        let (decision, indet_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &indet_approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+        engine
+            .record(
+                &governed,
+                &principal,
+                &indet_id.expect("indet id"),
+                &Outcome::Fs {
+                    path: Path::new("~/indet.txt"),
+                    operation: FsOperation::ReadContent,
+                    result: FsResult::Indeterminate,
+                },
+            )
+            .expect("record indeterminate read");
+
+        engine.shutdown_remote();
+
+        let seen = grimsel.requests();
+        let records: Vec<_> = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /v1/record"))
+            .map(|(_, body)| body)
+            .collect();
+        let find_record = |path: &str, kind: &str| {
+            records
+                .iter()
+                .copied()
+                .find(|body| {
+                    body["event"]["kind"] == kind
+                        && dbox_proto::event_from_json(&body["event"], 0)
+                            .ok()
+                            .is_some_and(|ev| {
+                                ev.field_path(&["input".into(), "path".into()])
+                                    == Some(&Value::String(path.to_string()))
+                            })
+                })
+                .unwrap_or_else(|| panic!("missing {kind} record for {path}"))
+        };
+        let parse_envelope = |body: &serde_json::Value| -> RequestEnvelope {
+            body.get("envelope")
+                .cloned()
+                .map(|val| serde_json::from_value(val).expect("valid envelope"))
+                .unwrap_or_default()
+        };
+
+        let stable_env = parse_envelope(find_record("~/stable.txt", "response"));
+        assert_eq!(stable_env.file_meta, Some(stable_meta));
+        assert_eq!(
+            stable_env.file_content_sha256.as_deref(),
+            Some(stable_sha.as_str())
+        );
+        assert!(!stable_env.file_hash_drift_unverifiable);
+
+        let modified_env = parse_envelope(find_record("~/modified.txt", "response"));
+        assert!(modified_env.file_content_sha256.is_none());
+        assert!(modified_env.file_hash_drift_unverifiable);
+
+        let replaced_env = parse_envelope(find_record("~/replaced.txt", "response"));
+        assert_eq!(replaced_env.file_meta, Some(replaced_meta));
+        assert!(replaced_env.file_content_sha256.is_none());
+        assert!(replaced_env.file_hash_drift_unverifiable);
+
+        let grown_env = parse_envelope(find_record("~/grown.bin", "response"));
+        assert!(grown_env.file_content_sha256.is_none());
+        assert!(grown_env.file_hash_drift_unverifiable);
+
+        let desc_env = parse_envelope(find_record("~/descriptor.txt", "response"));
+        assert!(desc_env.file_content_sha256.is_none());
+        assert!(desc_env.file_hash_drift_unverifiable);
+
+        let failed_env = parse_envelope(find_record("~/stable.txt", "error"));
+        assert!(failed_env.file_content_sha256.is_none());
+        assert!(!failed_env.file_hash_drift_unverifiable);
+
+        let indet_env = parse_envelope(find_record("~/indet.txt", "response"));
+        assert!(indet_env.file_content_sha256.is_none());
+        assert!(indet_env.file_hash_drift_unverifiable);
+    }
+
+    #[test]
+    fn remote_virtual_and_non_regular_paths_withhold_digest_and_fail_closed_on_read() {
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-virtual-fs", "team-sec");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let governed = GovernedBox::assigned("box-virtual-fs");
+        let principal = Principal::agent();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Virtual / non-existent host path on ReadContent -> no file_meta or sha256 at decide,
+        //    and Completed outcome marks file_hash_drift_unverifiable = true without hashing.
+        let virtual_read_path = dir.path().join("virtual_mem_read.txt");
+        let virtual_read_approved =
+            ApprovedPath::under_home(virtual_read_path.clone(), Some(dir.path()));
+        let (decision, virtual_read_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &virtual_read_approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+        engine
+            .record(
+                &governed,
+                &principal,
+                &virtual_read_id.expect("virtual read id"),
+                &Outcome::Fs {
+                    path: Path::new("~/virtual_mem_read.txt"),
+                    operation: FsOperation::ReadContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record virtual read");
+
+        // 2. Virtual path absent at decide time must NOT adopt an unrelated host file created
+        //    under the same spelling before Completed is recorded.
+        let late_host_path = dir.path().join("virtual_shadowed.txt");
+        let late_host_approved = ApprovedPath::under_home(late_host_path.clone(), Some(dir.path()));
+        let (decision, late_host_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &late_host_approved,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(decision.is_allow());
+        std::fs::write(&late_host_path, b"unrelated-host-file").expect("plant unrelated host file");
+        engine
+            .record(
+                &governed,
+                &principal,
+                &late_host_id.expect("late host id"),
+                &Outcome::Fs {
+                    path: Path::new("~/virtual_shadowed.txt"),
+                    operation: FsOperation::ReadContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record shadowed virtual read");
+
+        // 3. Virtual / non-existent host path on WriteContent Completed -> no spurious file_meta
+        //    or file_content_sha256.
+        let virtual_write_path = dir.path().join("virtual_mem_write.txt");
+        let virtual_write_approved = ApprovedPath::under_home(virtual_write_path, Some(dir.path()));
+        let (decision, virtual_write_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &virtual_write_approved,
+                operation: FsOperation::WriteContent,
+            },
+        );
+        assert!(decision.is_allow());
+        engine
+            .record(
+                &governed,
+                &principal,
+                &virtual_write_id.expect("virtual write id"),
+                &Outcome::Fs {
+                    path: Path::new("~/virtual_mem_write.txt"),
+                    operation: FsOperation::WriteContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record virtual write");
+
+        // 4. Oversized (> 4 MiB) WriteContent Completed preserves file_meta and withholds sha256.
+        let oversized_write_path = dir.path().join("oversized_write.bin");
+        let oversized_write_approved =
+            ApprovedPath::under_home(oversized_write_path.clone(), Some(dir.path()));
+        let (decision, oversized_write_id) = engine.decide(
+            &governed,
+            &principal,
+            &Request::Fs {
+                path: &oversized_write_approved,
+                operation: FsOperation::WriteContent,
+            },
+        );
+        assert!(decision.is_allow());
+        {
+            let file = std::fs::File::create(&oversized_write_path).expect("create oversized");
+            file.set_len(MAX_HASHED_FILE_BYTES + 1)
+                .expect("set oversized len");
+        }
+        let oversized_meta = probe_file_meta(&oversized_write_path, true)
+            .expect("probe oversized write")
+            .file_meta;
+        engine
+            .record(
+                &governed,
+                &principal,
+                &oversized_write_id.expect("oversized write id"),
+                &Outcome::Fs {
+                    path: Path::new("~/oversized_write.bin"),
+                    operation: FsOperation::WriteContent,
+                    result: FsResult::Completed,
+                },
+            )
+            .expect("record oversized write");
+
+        // 5. Non-regular host object (FIFO) on WriteContent Completed preserves file_meta and
+        //    withholds file_content_sha256 without blocking.
+        #[cfg(unix)]
+        let fifo_meta = {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            let fifo_path = dir.path().join("write_target.fifo");
+            let c_path = CString::new(fifo_path.as_os_str().as_bytes()).expect("fifo cstring");
+            // SAFETY: `c_path` is a valid NUL-terminated path string.
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed");
+            let fifo_meta = probe_file_meta(&fifo_path, true)
+                .expect("probe fifo")
+                .file_meta;
+            let fifo_approved = ApprovedPath::under_home(fifo_path, Some(dir.path()));
+            let (decision, fifo_id) = engine.decide(
+                &governed,
+                &principal,
+                &Request::Fs {
+                    path: &fifo_approved,
+                    operation: FsOperation::WriteContent,
+                },
+            );
+            assert!(decision.is_allow());
+            engine
+                .record(
+                    &governed,
+                    &principal,
+                    &fifo_id.expect("fifo id"),
+                    &Outcome::Fs {
+                        path: Path::new("~/write_target.fifo"),
+                        operation: FsOperation::WriteContent,
+                        result: FsResult::Completed,
+                    },
+                )
+                .expect("record fifo write");
+            fifo_meta
+        };
+
+        engine.shutdown_remote();
+
+        let seen = grimsel.requests();
+        let records: Vec<_> = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /v1/record"))
+            .map(|(_, body)| body)
+            .collect();
+        let parse_record_env = |path: &str| -> RequestEnvelope {
+            let body = records
+                .iter()
+                .copied()
+                .find(|body| {
+                    dbox_proto::event_from_json(&body["event"], 0)
+                        .ok()
+                        .is_some_and(|ev| {
+                            ev.field_path(&["input".into(), "path".into()])
+                                == Some(&Value::String(path.to_string()))
+                        })
+                })
+                .unwrap_or_else(|| panic!("missing record for {path}"));
+            body.get("envelope")
+                .cloned()
+                .map(|val| serde_json::from_value(val).expect("valid envelope"))
+                .unwrap_or_default()
+        };
+
+        let virtual_read_env = parse_record_env("~/virtual_mem_read.txt");
+        assert!(virtual_read_env.file_meta.is_none());
+        assert!(virtual_read_env.file_content_sha256.is_none());
+        assert!(virtual_read_env.file_hash_drift_unverifiable);
+
+        let shadowed_env = parse_record_env("~/virtual_shadowed.txt");
+        assert!(shadowed_env.file_meta.is_none());
+        assert!(shadowed_env.file_content_sha256.is_none());
+        assert!(shadowed_env.file_hash_drift_unverifiable);
+
+        let virtual_write_env = parse_record_env("~/virtual_mem_write.txt");
+        assert!(virtual_write_env.file_meta.is_none());
+        assert!(virtual_write_env.file_content_sha256.is_none());
+        assert!(!virtual_write_env.file_hash_drift_unverifiable);
+
+        let oversized_write_env = parse_record_env("~/oversized_write.bin");
+        assert_eq!(oversized_write_env.file_meta, Some(oversized_meta));
+        assert!(oversized_write_env.file_content_sha256.is_none());
+        assert!(!oversized_write_env.file_hash_drift_unverifiable);
+
+        #[cfg(unix)]
+        {
+            let fifo_env = parse_record_env("~/write_target.fifo");
+            assert_eq!(fifo_env.file_meta, Some(fifo_meta));
+            assert!(fifo_env.file_content_sha256.is_none());
+            assert!(!fifo_env.file_hash_drift_unverifiable);
+        }
     }
 }
