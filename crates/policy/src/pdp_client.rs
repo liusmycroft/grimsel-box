@@ -206,6 +206,17 @@ struct PendingRecords {
     dropped_indeterminate: u64,
 }
 
+pub(crate) fn is_residency_gate_blocked(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::ServerError {
+            status: 403,
+            code,
+            ..
+        } if code == dbox_proto::error_code::RESIDENCY_GATE_BLOCKED
+    )
+}
+
 fn is_transient_record_error(err: &ClientError) -> bool {
     matches!(
         err,
@@ -215,7 +226,7 @@ fn is_transient_record_error(err: &ClientError) -> bool {
                 status: 429 | 500..=599,
                 ..
             }
-    )
+    ) || is_residency_gate_blocked(err)
 }
 
 fn buffer_pending_record(
@@ -243,6 +254,8 @@ fn buffer_pending_record(
     false
 }
 
+type ResidencyGateWake = Arc<dyn Fn() + Send + Sync + 'static>;
+
 struct PdpClientInner {
     base_url: String,
     auth_header: Option<String>,
@@ -253,6 +266,8 @@ struct PdpClientInner {
     instance_nonce: u64,
     default_envelope: Arc<RwLock<DefaultEnvelope>>,
     pending_records: Arc<Mutex<PendingRecords>>,
+    residency_suspended: Arc<AtomicBool>,
+    residency_gate_wake: Arc<Mutex<Option<ResidencyGateWake>>>,
     flush_lock: Mutex<()>,
     flushed: AtomicBool,
     indeterminate_tx: Mutex<Option<SyncSender<PendingRecordEntry>>>,
@@ -334,10 +349,31 @@ impl PdpClientInner {
         self.flush_pending_locked(deadline)
     }
 
+    fn wake_residency_gate(&self) {
+        let cb = self
+            .residency_gate_wake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
     /// Replay pending outcomes in order while the caller holds `flush_lock`.
     fn flush_pending_locked(&self, deadline: Option<Instant>) -> Result<(), ClientError> {
+        if self.residency_suspended.load(Ordering::Acquire) {
+            return Err(ClientError::Transport(
+                "residency gate suspended; pending audit replay paused".to_string(),
+            ));
+        }
         let mut first_perm_err = None;
         loop {
+            if self.residency_suspended.load(Ordering::Acquire) {
+                return Err(ClientError::Transport(
+                    "residency gate suspended; pending audit replay paused".to_string(),
+                ));
+            }
             let (event, envelope) = {
                 let pending = self.pending();
                 if pending.dropped > 0 {
@@ -366,6 +402,9 @@ impl PdpClientInner {
                 }
                 Err(err) => {
                     let err = self.redact_error(err, extra_deleg);
+                    if is_residency_gate_blocked(&err) {
+                        self.wake_residency_gate();
+                    }
                     if is_transient_record_error(&err) {
                         return Err(err);
                     }
@@ -479,7 +518,12 @@ impl PdpClient {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let default_envelope = Arc::new(RwLock::new(DefaultEnvelope::default()));
         let pending_records = Arc::new(Mutex::new(PendingRecords::default()));
+        let residency_suspended = Arc::new(AtomicBool::new(false));
+        let residency_gate_wake: Arc<Mutex<Option<ResidencyGateWake>>> =
+            Arc::new(Mutex::new(None));
         let worker_pending = Arc::clone(&pending_records);
+        let worker_suspended = Arc::clone(&residency_suspended);
+        let worker_wake = Arc::clone(&residency_gate_wake);
 
         let worker_agent = agent.clone();
         let worker_base_url = base_url.clone();
@@ -492,6 +536,10 @@ impl PdpClient {
             .spawn(move || {
                 let _guard = DoneGuard(worker_done);
                 while let Ok((event, envelope)) = rx.recv() {
+                    if worker_suspended.load(Ordering::Acquire) {
+                        let _ = buffer_pending_record(&worker_pending, event, envelope, true);
+                        continue;
+                    }
                     if let Err(err) = send_record_once_or_connect_retry(
                         &worker_agent,
                         &worker_base_url,
@@ -514,6 +562,15 @@ impl PdpClient {
                                 extra_deleg,
                             ],
                         );
+                        if is_residency_gate_blocked(&err) {
+                            let cb = worker_wake
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(cb) = cb {
+                                cb();
+                            }
+                        }
                         if is_transient_record_error(&err) {
                             let _ = buffer_pending_record(&worker_pending, event, envelope, true);
                             diagnostics::diag!(
@@ -555,6 +612,8 @@ impl PdpClient {
                     .hash_one((SystemTime::now(), std::process::id())),
                 default_envelope,
                 pending_records,
+                residency_suspended,
+                residency_gate_wake,
                 flush_lock: Mutex::new(()),
                 flushed: AtomicBool::new(false),
                 indeterminate_tx: Mutex::new(indeterminate_tx),
@@ -623,6 +682,40 @@ impl PdpClient {
         } else {
             Some(merged)
         }
+    }
+
+    /// Returns the random 64-bit per-client instance nonce generated at client construction.
+    pub fn instance_nonce(&self) -> u64 {
+        self.inner.instance_nonce
+    }
+
+    /// Registers a callback invoked immediately when a `403 RESIDENCY_GATE_BLOCKED` response is
+    /// observed on record or replay paths.
+    pub(crate) fn set_residency_gate_wake(&self, wake: ResidencyGateWake) {
+        *self
+            .inner
+            .residency_gate_wake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(wake);
+    }
+
+    pub(crate) fn clear_residency_gate_wake(&self) {
+        *self
+            .inner
+            .residency_gate_wake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn set_residency_suspended(&self, suspended: bool) {
+        self.inner
+            .residency_suspended
+            .store(suspended, Ordering::Release);
+    }
+
+    /// Attempts an immediate FIFO replay of buffered pending audit outcomes.
+    pub(crate) fn flush_pending_records_now(&self) -> Result<(), ClientError> {
+        self.inner.flush_pending_records(None)
     }
 
     /// Returns whether outcome recording failures surface as errors on permanent failures.
@@ -735,6 +828,24 @@ impl PdpClient {
         deadline: Option<Instant>,
     ) -> Result<RecordResponse, RecordError> {
         let envelope = self.merge_envelope(envelope);
+        if self.inner.residency_suspended.load(Ordering::Acquire) {
+            let err = ClientError::ServerError {
+                status: 403,
+                code: dbox_proto::error_code::RESIDENCY_GATE_BLOCKED.to_string(),
+                message: "residency gate suspended; outcome buffered for replay".to_string(),
+                details: Vec::new(),
+            };
+            return if buffer_pending_record(
+                &self.inner.pending_records,
+                event.clone(),
+                envelope,
+                false,
+            ) {
+                Err(RecordError::Buffered(err))
+            } else {
+                Err(RecordError::QueueOverflow(err))
+            };
+        }
         let extra_deleg = envelope
             .as_ref()
             .and_then(|e| e.delegation_permit.as_deref());
@@ -749,6 +860,9 @@ impl PdpClient {
             Ok(resp) => Ok(resp),
             Err(err) => {
                 let err = self.inner.redact_error(err, extra_deleg);
+                if is_residency_gate_blocked(&err) {
+                    self.inner.wake_residency_gate();
+                }
                 if is_transient_record_error(&err) {
                     if buffer_pending_record(
                         &self.inner.pending_records,
@@ -804,6 +918,23 @@ impl PdpClient {
             &url,
             self.inner.auth_header.as_deref(),
             req,
+        )
+        .map_err(|err| self.inner.redact_error(err, None))
+    }
+
+    /// Sends a heartbeat bounded by `timeout` (used for best-effort terminal shutdown heartbeats).
+    pub(crate) fn send_heartbeat_with_timeout(
+        &self,
+        req: &HeartbeatRequest,
+        timeout: Duration,
+    ) -> Result<HeartbeatResponse, ClientError> {
+        let url = self.url("/v1/agents/heartbeat");
+        post_json_until(
+            &self.inner.agent,
+            &url,
+            self.inner.auth_header.as_deref(),
+            req,
+            Instant::now().checked_add(timeout),
         )
         .map_err(|err| self.inner.redact_error(err, None))
     }
@@ -1375,6 +1506,7 @@ pub(crate) mod tests {
                 workload: Some("claude".to_string()),
                 policy_generation: None,
                 labels: std::collections::BTreeMap::new(),
+                ..Default::default()
             })
             .expect("heartbeat");
         assert!(hb.ok);
@@ -1554,6 +1686,7 @@ pub(crate) mod tests {
                 workload: None,
                 policy_generation: None,
                 labels: std::collections::BTreeMap::new(),
+                ..Default::default()
             })
             .expect_err("401 heartbeat");
         let hb_text = format!("{hb_err} | {hb_err:?}");

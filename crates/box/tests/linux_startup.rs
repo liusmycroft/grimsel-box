@@ -916,6 +916,7 @@ print("ALL_OK" if all(results) else "SOME_FAILED", flush=True)
                 ok: true,
                 server_ts_ns: 1,
                 current_generation: 1,
+                ..Default::default()
             })
             .expect("serialize heartbeat")
         }

@@ -107,6 +107,9 @@ pub(super) struct ShellSpec {
 
     /// The `[tool]` file each declared bare name runs, in place of a host `PATH` lookup.
     pub(super) host_programs: box_shell::HostPrograms,
+
+    /// Shared suspension gate checked before new shell/Monty host effects execute.
+    pub(super) suspend_gate: Arc<crate::run::contain::supervise::SuspendGate>,
 }
 
 impl ShellSpec {
@@ -134,6 +137,7 @@ impl ShellSpec {
             Arc::clone(&self.reach),
             Arc::clone(recorder),
             self.host_spawner.clone(),
+            Arc::clone(&self.suspend_gate),
             // **Reporting under the operator home, so a rule reads `~/<relative>`.** A policy is
             // checked into the operator's repository and has to hold in every clone; a host path
             match self.reach.reported_home() {
@@ -198,6 +202,7 @@ impl ShellSpec {
         let governed = self.governed.clone();
         let recorder = Arc::clone(&self.recorder);
         let egress = self.egress.clone();
+        let suspend_gate = Arc::clone(&self.suspend_gate);
         Arc::new(move |source: String| {
             let reach = Arc::clone(&reach);
             let policy = Arc::clone(&policy);
@@ -205,8 +210,9 @@ impl ShellSpec {
             let egress = egress.clone();
             let recorder = Arc::clone(&recorder);
             let correlation = correlation.clone();
+            let suspend_gate = Arc::clone(&suspend_gate);
             Box::pin(async move {
-                let monty = crate::run::broker::python::drive_monty(
+                let monty = crate::run::broker::python::drive_monty_with_gate(
                     source,
                     crate::run::broker::python::PYTHON_ORIGIN.to_string(),
                     &reach,
@@ -214,6 +220,7 @@ impl ShellSpec {
                     &governed,
                     egress.as_ref(),
                     &recorder,
+                    Some(suspend_gate),
                 );
                 let outcome = correlation.scope(monty).await;
                 ScriptOutcome {
@@ -299,6 +306,7 @@ fn verify_direct_binds(filesystem: &Filesystem, declared: &[(&str, &str)]) -> io
 /// The reachable set, as a deny-only floor over the Shell's own admission seam.
 struct ReachFloor {
     host_spawner: Option<crate::run::hosted::ToolSpawner>,
+    suspend_gate: Arc<crate::run::contain::supervise::SuspendGate>,
     reach: Arc<Reach>,
     inner: Arc<dyn EffectInterceptor>,
     recorder: Arc<DecisionRecorder>,
@@ -309,10 +317,12 @@ impl ReachFloor {
         reach: Arc<Reach>,
         recorder: Arc<DecisionRecorder>,
         host_spawner: Option<crate::run::hosted::ToolSpawner>,
+        suspend_gate: Arc<crate::run::contain::supervise::SuspendGate>,
         inner: Arc<dyn EffectInterceptor>,
     ) -> Arc<dyn EffectInterceptor> {
         Arc::new(Self {
             host_spawner,
+            suspend_gate,
             reach,
             inner,
             recorder,
@@ -547,6 +557,12 @@ impl EffectInterceptor for ReachFloor {
         Self: 'future,
     {
         Box::pin(async move {
+            let Some(_op_guard) = self.suspend_gate.try_enter_op() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "workload execution is suspended by residency gate",
+                ));
+            };
             let spawn_directory = match (effect, &self.host_spawner) {
                 (
                     EffectAttempt::ShellSpawn {
@@ -1029,6 +1045,7 @@ mod tests {
         let policy = Arc::new(open_policy(Vec::<Policy>::new()));
         ReachFloor {
             host_spawner: None,
+            suspend_gate: crate::run::contain::supervise::SuspendGate::new(),
             reach,
             inner: ShellPolicyInterceptor::into_handle(
                 policy,
@@ -1052,6 +1069,7 @@ mod tests {
         (
             ReachFloor {
                 host_spawner: None,
+                suspend_gate: crate::run::contain::supervise::SuspendGate::new(),
                 reach,
                 inner: ShellPolicyInterceptor::into_handle(
                     policy,
@@ -1265,6 +1283,7 @@ mod tests {
         let recorder = DecisionRecorder::discarding();
         let floor = ReachFloor {
             host_spawner: None,
+            suspend_gate: crate::run::contain::supervise::SuspendGate::new(),
             reach,
             inner: ShellPolicyInterceptor::into_handle_reporting_under(
                 policy,
@@ -1327,6 +1346,7 @@ mod tests {
         }]);
         let floor = ReachFloor {
             host_spawner: None,
+            suspend_gate: crate::run::contain::supervise::SuspendGate::new(),
             reach: Arc::new(reach),
             inner: ShellPolicyInterceptor::into_handle_reporting_under(
                 Arc::new(policy),
@@ -1429,6 +1449,7 @@ mod tests {
         }]));
         let floor = ReachFloor {
             host_spawner: None,
+            suspend_gate: crate::run::contain::supervise::SuspendGate::new(),
             reach,
             inner: ShellPolicyInterceptor::into_handle_reporting_under(
                 policy,
@@ -1501,6 +1522,7 @@ mod tests {
         }]));
         ReachFloor {
             host_spawner: None,
+            suspend_gate: crate::run::contain::supervise::SuspendGate::new(),
             reach,
             inner: ShellPolicyInterceptor::into_handle_reporting_under(
                 policy,

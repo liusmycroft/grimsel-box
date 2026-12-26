@@ -92,6 +92,19 @@ impl MitmHandle {
         vars
     }
 
+    /// Reversibly pause or resume admission of new client connections without stopping the
+    /// listener accept loop. When `suspended` is `true`, all currently active client sockets are
+    /// shut down immediately so workers finish and record terminal outcomes.
+    pub fn set_suspended(&self, suspended: bool) {
+        self.connections.set_suspended(suspended);
+    }
+
+    /// Wait until all active connection workers have released their slots, or until `timeout`
+    /// elapses. Returns `true` when drained.
+    pub fn wait_active_connections_drained(&self, timeout: std::time::Duration) -> bool {
+        self.connections.wait_active_connections_drained(timeout)
+    }
+
     /// Stop admission, interrupt client sockets, and wake the listener; `Drop` joins its workers.
     pub fn shutdown(&self) {
         if !self.connections.shutdown() {
@@ -247,5 +260,92 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(5)).is_ok(),
             "MitmHandle::drop() must not hang under the AF_UNIX-only pin (a regression)"
         );
+    }
+
+    /// `MitmHandle::set_suspended(true)` cuts active sockets and pauses admission without
+    /// terminating `accept_loop`, and `set_suspended(false)` resumes normal acceptance on the
+    /// same live listener thread.
+    #[test]
+    fn set_suspended_is_reversible_without_stopping_accept_loop() {
+        use std::io::Read;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(Connections::new(4));
+        let accepted = Arc::new(AtomicU32::new(0));
+        let paused_drops = Arc::new(AtomicU32::new(0));
+        let accepted_bg = accepted.clone();
+        let paused_drops_bg = paused_drops.clone();
+        let accept_thread = {
+            let connections = connections.clone();
+            std::thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    if connections.is_stopped() {
+                        break;
+                    }
+                    let Ok(stream) = incoming else {
+                        continue;
+                    };
+                    let shutdown = crate::transport::socket::Socket::shutdown_handle(&stream)
+                        .expect("shutdown handle");
+                    let permit = match connections.acquire(shutdown) {
+                        super::super::listener::AcquireResult::Permit(p) => p,
+                        super::super::listener::AcquireResult::Paused => {
+                            paused_drops_bg.fetch_add(1, Ordering::SeqCst);
+                            drop(stream);
+                            continue;
+                        }
+                        super::super::listener::AcquireResult::Stopped => break,
+                    };
+                    accepted_bg.fetch_add(1, Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        let _permit = permit;
+                        let mut stream = stream;
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 1];
+                        let _ = stream.read(&mut buf);
+                    });
+                }
+            })
+        };
+        let handle = MitmHandle::new(
+            BoundTransport::Tcp(port),
+            None,
+            connections,
+            accept_thread,
+            None,
+        );
+
+        let mut c1 = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while accepted.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        handle.set_suspended(true);
+        let mut buf = [0u8; 1];
+        assert_eq!(c1.read(&mut buf).unwrap(), 0, "active socket must be shut down");
+        assert!(handle.wait_active_connections_drained(Duration::from_secs(2)));
+
+        let mut c2 = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(c2.read(&mut buf).unwrap(), 0, "paused connection must be dropped");
+        assert!(paused_drops.load(Ordering::SeqCst) >= 1);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        handle.set_suspended(false);
+        let _c3 = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while accepted.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "accept_loop must remain alive and accept new connections after resume"
+        );
+        drop(handle);
     }
 }

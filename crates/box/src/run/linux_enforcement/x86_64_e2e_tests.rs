@@ -968,6 +968,7 @@ when temporal {
                                     ok: true,
                                     server_ts_ns: ts_ns,
                                     current_generation: generation.load(Ordering::SeqCst),
+                                    ..Default::default()
                                 };
                                 (
                                     "200 OK",
@@ -2142,6 +2143,7 @@ when { context.input.path == "~/protected.txt" };
                                         ok: true,
                                         server_ts_ns: ts_ns,
                                         current_generation: 1,
+                                        ..Default::default()
                                     })
                                     .expect("serialize heartbeat")
                                 };

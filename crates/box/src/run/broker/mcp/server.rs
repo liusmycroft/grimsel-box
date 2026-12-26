@@ -57,6 +57,10 @@ pub(crate) struct RunningMcpServer {
     /// uncontained case; this retention just rides along. `None` for an uncontained server.
     #[cfg(unix)]
     _leaf_retention: Option<crate::run::contain::supervise::StreamingLeafRetention>,
+
+    /// Registration guard for a non-contained server so teardown unregisters its process group.
+    #[cfg(unix)]
+    _workload_guard: Option<crate::run::contain::supervise::WorkloadGroupGuard>,
 }
 
 /// The most unterminated frame text one server may accumulate.
@@ -640,7 +644,14 @@ impl RunningMcpServer {
         home: &Path,
         cwd: &Path,
     ) -> io::Result<(Self, tokio::process::ChildStdout)> {
-        Self::start_with(admitted, home, Some(cwd), None).await
+        Self::start_with(
+            admitted,
+            home,
+            Some(cwd),
+            None,
+            crate::run::contain::supervise::global_workload_registry(),
+        )
+        .await
     }
 
     /// Start an admitted server in an already-open working directory.
@@ -649,7 +660,14 @@ impl RunningMcpServer {
         home: &Path,
         cwd: &std::fs::File,
     ) -> io::Result<(Self, tokio::process::ChildStdout)> {
-        Self::start_with(admitted, home, None, Some(cwd)).await
+        Self::start_with(
+            admitted,
+            home,
+            None,
+            Some(cwd),
+            crate::run::contain::supervise::global_workload_registry(),
+        )
+        .await
     }
 
     async fn start_with(
@@ -657,6 +675,8 @@ impl RunningMcpServer {
         home: &Path,
         cwd: Option<&Path>,
         cwd_handle: Option<&std::fs::File>,
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        registry: std::sync::Arc<crate::run::contain::supervise::WorkloadGroupRegistry>,
     ) -> io::Result<(Self, tokio::process::ChildStdout)> {
         let mut command = tokio::process::Command::new(admitted.executable());
         command
@@ -695,6 +715,29 @@ impl RunningMcpServer {
             }
         }
 
+        #[cfg(unix)]
+        let (mut child, workload_guard) = registry.spawn_and_register(
+                false,
+                || {
+                    command.spawn().map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!(
+                                "start MCP server {:?} ({}): {error}",
+                                admitted.name,
+                                admitted.executable()
+                            ),
+                        )
+                    })
+                },
+                |child| {
+                    child
+                        .id()
+                        .ok_or_else(|| io::Error::other("the MCP server has no process id"))
+                        .map(|pid| pid as libc::pid_t)
+                },
+            )?;
+        #[cfg(not(unix))]
         let mut child = command.spawn().map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -739,6 +782,8 @@ impl RunningMcpServer {
                 // An uncontained server retains nothing beyond its own child.
                 #[cfg(unix)]
                 _leaf_retention: None,
+                #[cfg(unix)]
+                _workload_guard: Some(workload_guard),
             },
             stdout,
         ))
@@ -768,6 +813,7 @@ impl RunningMcpServer {
                 #[cfg(test)]
                 stop_and_wait_completion: None,
                 _leaf_retention: Some(parts.retention),
+                _workload_guard: None,
             },
             parts.stdout,
         ))
@@ -918,16 +964,25 @@ impl RunningMcpServer {
             output
         };
         self.stdin.take();
-        self.signal_process_group(libc::SIGTERM);
-        let wait = tokio::time::timeout(Duration::from_secs(1), self.child.wait()).await;
-        let wait = match wait {
-            Ok(wait) => wait,
-            Err(_) => {
-                self.signal_process_group(libc::SIGKILL);
-                self.child.wait().await
-            }
+        let wait = if self.is_suspended() {
+            // Frozen tasks in `'T'` state cannot handle `SIGTERM`; skip the 1-second grace and
+            // kill the whole descendant tree and process group immediately.
+            self.kill_frozen_or_group();
+            let _ = self.child.start_kill();
+            self.child.wait().await
+        } else {
+            self.signal_process_group(libc::SIGTERM);
+            let wait = tokio::time::timeout(Duration::from_secs(1), self.child.wait()).await;
+            let wait = match wait {
+                Ok(wait) => wait,
+                Err(_) => {
+                    self.signal_process_group(libc::SIGKILL);
+                    self.child.wait().await
+                }
+            };
+            self.signal_process_group(libc::SIGKILL);
+            wait
         };
-        self.signal_process_group(libc::SIGKILL);
         #[cfg(test)]
         {
             if let Some(output) = output {
@@ -940,6 +995,44 @@ impl RunningMcpServer {
             let _ = completion.send(());
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn active_workload_guard(&self) -> Option<&crate::run::contain::supervise::WorkloadGroupGuard> {
+        self._workload_guard.as_ref().or_else(|| {
+            self._leaf_retention
+                .as_ref()
+                .and_then(|retention| retention.workload_guard())
+        })
+    }
+
+    #[cfg(unix)]
+    fn is_suspended(&self) -> bool {
+        self.active_workload_guard()
+            .is_some_and(|guard| guard.registry().is_suspended())
+    }
+
+    #[cfg(not(unix))]
+    fn is_suspended(&self) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    fn kill_frozen_or_group(&self) {
+        let frozen_pids = self
+            .active_workload_guard()
+            .map(|guard| guard.registry().frozen_pids_for(guard.id()))
+            .unwrap_or_default();
+        crate::run::contain::supervise::kill_process_tree_now(
+            self.process_group,
+            Some(self.process_group),
+            &frozen_pids,
+        );
+    }
+
+    #[cfg(not(unix))]
+    fn kill_frozen_or_group(&mut self) {
+        let _ = self.child.start_kill();
     }
 
     #[cfg(unix)]
@@ -1001,7 +1094,11 @@ fn signal_process_group(process_group: libc::pid_t, signal: libc::c_int) {
 impl Drop for RunningMcpServer {
     fn drop(&mut self) {
         self.stdin.take();
-        self.signal_process_group(libc::SIGKILL);
+        if self.is_suspended() {
+            self.kill_frozen_or_group();
+        } else {
+            self.signal_process_group(libc::SIGKILL);
+        }
         let _ = self.child.start_kill();
     }
 }
@@ -1544,6 +1641,95 @@ done
             !complete[0].contains('\u{FFFD}'),
             "no replacement character may appear: {}",
             complete[0]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn running_mcp_server_stop_and_wait_kills_frozen_tree_without_grace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("pids");
+        let script = format!(
+            "trap '' TERM; setsid sh -c 'trap \"\" TERM; sleep 300' </dev/null >/dev/null 2>&1 & printf '%s %s' \"$$\" \"$!\" > '{}'; wait",
+            pid_file.display()
+        );
+        let server = McpServer {
+            name: "frozen-test".to_string(),
+            command: vec!["/bin/sh".to_string(), "-c".to_string(), script],
+            argument_wildcards: false,
+        };
+        let reg = crate::run::contain::supervise::WorkloadGroupRegistry::new();
+        let (mut running, _stdout) =
+            RunningMcpServer::start_with(&server, dir.path(), Some(dir.path()), None, std::sync::Arc::clone(&reg))
+                .await
+                .expect("start mcp");
+        let pids = crate::test_support::wait_for_pids(&pid_file, 2)
+            .await
+            .expect("leader and setsid child pids");
+        let mitm = {
+            struct AllowAll;
+            struct Permit;
+            impl egress_gateway::EffectPermit for Permit {
+                fn record_outcome(
+                    self: Box<Self>,
+                    _: egress_gateway::EffectOutcome,
+                ) -> io::Result<()> {
+                    Ok(())
+                }
+                fn mark_indeterminate(self: Box<Self>) {}
+            }
+            impl egress_gateway::EffectInterceptor for AllowAll {
+                fn intercept(
+                    &self,
+                    _: &egress_gateway::EffectAttempt<'_>,
+                ) -> io::Result<Box<dyn egress_gateway::EffectPermit>> {
+                    Ok(Box::new(Permit))
+                }
+            }
+            std::sync::Arc::new(
+                egress_gateway::MitmInterceptor::start_with(
+                    egress_gateway::MitmConfig::default(),
+                    egress_gateway::CapabilitySet::default(),
+                    std::sync::Arc::new(AllowAll),
+                    Box::new(egress_gateway::StubEmitter::new()),
+                    None,
+                )
+                .expect("start mitm"),
+            )
+        };
+        let controller = crate::run::contain::supervise::ExecutionController::new(
+            std::sync::Arc::new(crate::test_support::open_policy(Vec::new())),
+            mitm,
+            crate::run::contain::supervise::SuspendGate::new(),
+            std::sync::Arc::clone(&reg),
+            Duration::from_millis(500),
+        );
+        assert_eq!(
+            policy::ExecutionControlHandler::apply_execution_state(
+                &controller,
+                policy::AgentExecutionState::Suspended,
+                1,
+            ),
+            Ok(policy::AgentExecutionState::Suspended)
+        );
+        let started = Instant::now();
+        running.stop_and_wait().await.expect("stop frozen mcp");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "frozen MCP stop_and_wait must skip 1s SIGTERM grace, took {elapsed:?}"
+        );
+        assert!(
+            crate::test_support::processes_exit(&pids).await,
+            "frozen MCP leader and setsid child must exit: {pids:?}"
+        );
+        assert_eq!(
+            policy::ExecutionControlHandler::apply_execution_state(
+                &controller,
+                policy::AgentExecutionState::Running,
+                2,
+            ),
+            Ok(policy::AgentExecutionState::Running)
         );
     }
 }

@@ -171,6 +171,7 @@ impl BrokerHost {
         commands: Arc<crate::run::commands::ConfiguredCommands>,
         installation: Arc<crate::run::installation::TrustedInstallation>,
         hosted_mount_roots: &[PathBuf],
+        suspend_gate: Arc<crate::run::contain::supervise::SuspendGate>,
     ) -> Result<Self, BoxError> {
         let host_programs = commands
             .bare_names(record, &crate::run::contain::executable::host_search_path())
@@ -232,6 +233,7 @@ impl BrokerHost {
                     host_programs,
                     monty,
                     shell_limits,
+                    suspend_gate,
                     &ready_sender,
                     shutdown_receiver,
                 );
@@ -378,6 +380,30 @@ async fn authorize_mcp_start(
     }
 }
 
+/// Runs an async broker operation while waking immediately if `gate` enters residency suspend.
+async fn run_cancellable_by_suspend_gate<T>(
+    gate: &crate::run::contain::supervise::SuspendGate,
+    future: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    let cancelled = gate.cancelled();
+    tokio::pin!(cancelled);
+    cancelled.as_mut().enable();
+    if gate.is_suspended() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "workload execution is suspended by residency gate",
+        ));
+    }
+    tokio::select! {
+        biased;
+        _ = &mut cancelled => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "workload execution is suspended by residency gate",
+        )),
+        result = future => result,
+    }
+}
+
 /// Start one MCP server for this connection.
 async fn start_mcp_server(
     spec: &ShellSpec,
@@ -514,6 +540,7 @@ fn host(
     host_programs: box_shell::HostPrograms,
     monty: bool,
     limits: ShellLimits,
+    suspend_gate: Arc<crate::run::contain::supervise::SuspendGate>,
     ready: &std::sync::mpsc::Sender<io::Result<()>>,
     shutdown: oneshot::Receiver<()>,
 ) -> io::Result<()> {
@@ -555,6 +582,7 @@ fn host(
             recorder,
             host_spawner,
             host_programs,
+            suspend_gate,
         };
         // Built once here and dropped immediately — a *probe*, not the serving Shell.
         if let Err(error) = spec.build() {
@@ -890,6 +918,16 @@ async fn serve_transport(
                     }
                     // One MCP server, started outside the cage.
                     if let Interpreter::Mcp { server, arguments } = &interpreter {
+                        let Some(_op_guard) = spec.suspend_gate.try_enter_op() else {
+                            deny(
+                                &frames,
+                                id,
+                                DeniedKind::Internal,
+                                "workload execution is suspended by residency gate",
+                            )
+                            .await?;
+                            continue;
+                        };
                         let admitted = match crate::run::broker::mcp::admit_server(
                             &spec.mcp,
                             server,
@@ -922,8 +960,24 @@ async fn serve_transport(
                         let next_mcp_opened = mcp_opened
                             .checked_add(1)
                             .ok_or_else(|| invalid_input("too many MCP programs were opened"))?;
-                        match start_mcp_server(&spec, admitted, arguments).await {
+                        match run_cancellable_by_suspend_gate(
+                            &spec.suspend_gate,
+                            start_mcp_server(&spec, admitted, arguments),
+                        )
+                        .await
+                        {
                             Ok((running, stdout)) => {
+                                if spec.suspend_gate.is_suspended() {
+                                    drop(running);
+                                    deny(
+                                        &frames,
+                                        id,
+                                        DeniedKind::Internal,
+                                        "workload execution is suspended by residency gate",
+                                    )
+                                    .await?;
+                                    continue;
+                                }
                                 send(&frames, id, Body::McpReady).await?;
                                 let sequence = mcp_opened;
                                 mcp_opened = next_mcp_opened;
@@ -1007,16 +1061,27 @@ async fn serve_transport(
                         continue;
                     }
                     if python.contains(&id) {
+                        let Some(_op_guard) = spec.suspend_gate.try_enter_op() else {
+                            deny(
+                                &frames,
+                                id,
+                                DeniedKind::Internal,
+                                "workload execution is suspended by residency gate",
+                            )
+                            .await?;
+                            continue;
+                        };
                         let recorder = spec.recorder.for_request(correlation);
                         // Stateless, so it runs inline: there is no Program state a concurrent reader
                         // must reach, and no `Input`/`Signal` the interpreter can observe.
-                        let outcome = crate::run::broker::python::run_python(
+                        let outcome = crate::run::broker::python::run_python_with_gate(
                             source,
                             &spec.reach,
                             &spec.policy,
                             &spec.governed,
                             spec.egress.as_ref(),
                             &recorder,
+                            Some(Arc::clone(&spec.suspend_gate)),
                         )
                         .await;
                         for (stream, text) in [
@@ -1077,10 +1142,22 @@ async fn serve_transport(
                         .await?;
                         continue;
                     }
+                    let Some(op_guard) = spec.suspend_gate.try_enter_op() else {
+                        programs.insert(id, slot);
+                        deny(
+                            &frames,
+                            id,
+                            DeniedKind::Internal,
+                            "workload execution is suspended by residency gate",
+                        )
+                        .await?;
+                        continue;
+                    };
                     let recorder = spec.recorder.for_request(correlation.clone());
                     match spec.build_on(Arc::clone(&slot.backend), &recorder) {
                         Ok(shell) => slot.program.use_shell(shell),
                         Err(error) => {
+                            drop(op_guard);
                             programs.insert(id, slot);
                             deny(&frames, id, DeniedKind::Internal, &error.to_string()).await?;
                             continue;
@@ -1102,7 +1179,9 @@ async fn serve_transport(
                     let finished = finished.clone();
                     let request_timeout = spec.request_timeout;
                     let reach = Arc::clone(&spec.reach);
+                    let suspend_gate = Arc::clone(&spec.suspend_gate);
                     tokio::task::spawn_local(async move {
+                        let _op_guard = op_guard;
                         let status = correlation
                             .scope(run_call_in(
                                 &mut slot,
@@ -1111,6 +1190,7 @@ async fn serve_transport(
                                 id,
                                 request_timeout,
                                 &frames,
+                                &suspend_gate,
                             ))
                             .await
                             .unwrap_or(BOUNDARY_FAILURE_STATUS);
@@ -1498,9 +1578,10 @@ async fn run_call_in(
     id: ProgramId,
     request_timeout: Option<Duration>,
     frames: &tokio::sync::mpsc::Sender<OutboundFrame>,
+    suspend_gate: &Arc<crate::run::contain::supervise::SuspendGate>,
 ) -> io::Result<i32> {
     let Some((directory, reach)) = directory else {
-        return run_call(slot, command, id, request_timeout, frames).await;
+        return run_call(slot, command, id, request_timeout, frames, suspend_gate).await;
     };
     let started = tokio::time::Instant::now();
     let entered = match request_timeout {
@@ -1554,7 +1635,7 @@ async fn run_call_in(
         },
         None => None,
     };
-    run_call(slot, command, id, remaining, frames).await
+    run_call(slot, command, id, remaining, frames, suspend_gate).await
 }
 
 /// Drive one Call, forwarding output as it is produced.
@@ -1564,6 +1645,7 @@ async fn run_call(
     id: ProgramId,
     request_timeout: Option<Duration>,
     frames: &tokio::sync::mpsc::Sender<OutboundFrame>,
+    suspend_gate: &Arc<crate::run::contain::supervise::SuspendGate>,
 ) -> io::Result<i32> {
     let deadline =
         request_timeout.and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
@@ -1578,7 +1660,11 @@ async fn run_call(
         return Ok(BOUNDARY_FAILURE_STATUS);
     }
     let control = slot.control.clone();
-    if control.is_cancelled() {
+    let _cancel_guard = suspend_gate.register_cancel({
+        let control = control.clone();
+        move || control.signal()
+    });
+    if control.is_cancelled() || suspend_gate.is_suspended() {
         return Ok(BOUNDARY_FAILURE_STATUS);
     }
 
@@ -1592,7 +1678,7 @@ async fn run_call(
 
     // Drained inside the loop, so a chunk reaches the client while the Call is still running.
     let outcome = loop {
-        if control.is_cancelled() {
+        if control.is_cancelled() || suspend_gate.is_suspended() {
             break None;
         }
         tokio::select! {
@@ -1603,6 +1689,10 @@ async fn run_call(
                     break None;
                 }
                 break Some(outcome);
+            }
+            () = suspend_gate.cancelled() => {
+                control.signal();
+                break None;
             }
             chunk = output.next_chunk(), if !over_budget => {
                 let mut pending = Vec::new();
@@ -2102,6 +2192,7 @@ done"#;
             recorder: crate::run::telemetry::DecisionRecorder::discarding(),
             host_spawner: None,
             host_programs: Default::default(),
+            suspend_gate: crate::run::contain::supervise::SuspendGate::new(),
         })
     }
 
@@ -2367,6 +2458,7 @@ done"#;
             recorder: crate::run::telemetry::DecisionRecorder::discarding(),
             host_spawner: None,
             host_programs: Default::default(),
+            suspend_gate: crate::run::contain::supervise::SuspendGate::new(),
         })
     }
 
@@ -2828,6 +2920,7 @@ done"#;
                 1,
                 Some(timeout),
                 &frames,
+                &spec.suspend_gate,
             )
             .await
             .expect("the unrepresentable deadline is reported");
@@ -2849,6 +2942,7 @@ done"#;
                 1,
                 Some(Duration::from_secs(1)),
                 &frames,
+                &spec.suspend_gate,
             )
             .await
             .expect("a valid subsequent call succeeds");
@@ -2881,6 +2975,7 @@ done"#;
                 control: control.clone(),
             };
             let (frames, mut received) = tokio::sync::mpsc::channel(OUTBOUND_FRAME_DEPTH);
+            let suspend_gate = Arc::clone(&spec.suspend_gate);
             let mut call = tokio::task::spawn_local(async move {
                 run_call(
                     &mut slot,
@@ -2888,6 +2983,7 @@ done"#;
                     1,
                     spec.request_timeout,
                     &frames,
+                    &suspend_gate,
                 )
                 .await
             });
@@ -5199,6 +5295,7 @@ while test ! -e "$1"; do sleep 0.01; done"#;
                 recorder: crate::run::telemetry::DecisionRecorder::discarding(),
                 host_spawner: None,
                 host_programs: Default::default(),
+                suspend_gate: crate::run::contain::supervise::SuspendGate::new(),
             });
             let declared = spec.mcp[0].arguments().to_vec();
             let (_directory, socket) = serving_socket(spec);
@@ -5346,6 +5443,28 @@ while test ! -e "$1"; do sleep 0.01; done"#;
                 .expect("the MCP process is reaped");
             }
         }));
+    }
+
+    #[tokio::test]
+    async fn suspend_gate_cancels_pending_mcp_start_immediately() {
+        let gate = crate::run::contain::supervise::SuspendGate::new();
+        let op_guard = gate.try_enter_op().expect("enter before suspend");
+        let gate_bg = Arc::clone(&gate);
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            gate_bg.set_suspended(true);
+        });
+        let started = std::time::Instant::now();
+        let result: io::Result<()> =
+            run_cancellable_by_suspend_gate(&gate, std::future::pending()).await;
+        drop(op_guard);
+        cancel_task.await.expect("cancel task");
+        assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::Interrupted));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "cancel must wake promptly instead of waiting for drain_timeout"
+        );
+        assert!(gate.wait_drained(Duration::from_millis(50)));
     }
 
     #[cfg(unix)]
@@ -5519,6 +5638,7 @@ done"#,
                 recorder: crate::run::telemetry::DecisionRecorder::discarding(),
                 host_spawner: None,
                 host_programs: Default::default(),
+                suspend_gate: crate::run::contain::supervise::SuspendGate::new(),
             });
             let declared = spec.mcp[0].arguments().to_vec();
             let (_directory, socket) = serving_socket(spec);
@@ -5682,6 +5802,7 @@ done"#;
                 recorder: crate::run::telemetry::DecisionRecorder::discarding(),
                 host_spawner: None,
                 host_programs: Default::default(),
+                suspend_gate: crate::run::contain::supervise::SuspendGate::new(),
             });
             let declared = spec.mcp[0].arguments().to_vec();
             let (_directory, socket) = serving_socket(spec);

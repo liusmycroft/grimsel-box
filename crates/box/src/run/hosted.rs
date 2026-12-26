@@ -72,6 +72,42 @@ pub(crate) fn reload(sources: &[policy::Policy]) -> Result<(), BoxError> {
     result
 }
 
+/// Collects the normalized, deduplicated effective host readable and writable mount roots across
+/// `[agent]`, `[tool.*]`, and local `[mcp.*]` tables for remote `shell:spawn` reporting.
+fn collect_host_mount_roots(
+    record: &Record,
+    approved: &ApprovedReach,
+) -> (Vec<String>, Vec<String>) {
+    let mut readable = BTreeSet::new();
+    let mut writable = BTreeSet::new();
+    for table in record.process_tables().tables {
+        if let Some(reach) = approved.table(&table.name) {
+            for grant in &reach.grants {
+                let resolved = grant.resolved.to_string_lossy().into_owned();
+                match grant.operation {
+                    containment::Operation::Write => {
+                        writable.insert(resolved);
+                    }
+                    containment::Operation::Read
+                    | containment::Operation::List
+                    | containment::Operation::Metadata
+                    | containment::Operation::Exec => {
+                        readable.insert(resolved);
+                    }
+                    containment::Operation::Deny | containment::Operation::Connect => {}
+                }
+            }
+        }
+    }
+    for root in approved.hosted_mount_roots() {
+        readable.insert(root.to_string_lossy().into_owned());
+    }
+    (
+        readable.into_iter().collect(),
+        writable.into_iter().collect(),
+    )
+}
+
 /// What the workload's boundary needs from the box hosting it.
 #[derive(Debug, Clone)]
 pub(crate) struct Attachment {
@@ -700,7 +736,7 @@ pub(crate) struct HostedBox {
     coordinator_fatal: tokio::sync::mpsc::UnboundedReceiver<BoxError>,
 
     /// The egress gateway. Shutdown joins its listener and connection workers after the broker.
-    _proxy: Option<MitmHandle>,
+    _proxy: Option<Arc<MitmHandle>>,
 
     /// This box's policy engine, kept so shutdown can stop remote Grimsel heartbeats and flush.
     policy: Option<Arc<PolicyEngine>>,
@@ -1079,6 +1115,8 @@ impl HostedBox {
             protected_sources,
             commands,
         )?);
+        let (readable_mounts, writable_mounts) = collect_host_mount_roots(record, &approved);
+        policy.set_host_mount_roots(readable_mounts, writable_mounts);
         let broker_listener = BrokerHost::bind(root)?;
         #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
         let monitor_required = record.experimental_features.native_filesystem_policy;
@@ -1138,6 +1176,16 @@ impl HostedBox {
                 file_monitor.as_ref().map(|monitor| monitor.registration()),
             ))
         });
+        let proxy = Arc::new(proxy);
+        let suspend_gate = crate::run::contain::supervise::SuspendGate::new();
+        let execution_controller = Arc::new(crate::run::contain::supervise::ExecutionController::new(
+            Arc::clone(&policy),
+            Arc::clone(&proxy),
+            Arc::clone(&suspend_gate),
+            crate::run::contain::supervise::global_workload_registry(),
+            std::time::Duration::from_millis(500),
+        ));
+        policy.set_execution_control_handler(execution_controller);
         let broker = BrokerHost::start(
             broker_listener,
             root,
@@ -1155,6 +1203,7 @@ impl HostedBox {
             std::sync::Arc::clone(approved.commands()),
             std::sync::Arc::clone(approved.installation()),
             approved.hosted_mount_roots(),
+            suspend_gate,
         )?;
         BoxLive::publish(root, proxy_port)?;
         let published = PublishedRecord(root.clone());
@@ -1229,7 +1278,10 @@ impl HostedBox {
         drop(self.broker.take());
         drop(self.discovery.take());
         let native = self.stop_native();
-        drop(self._proxy.take());
+        if let Some(proxy) = self._proxy.take() {
+            proxy.shutdown();
+            drop(proxy);
+        }
         if let Some(policy) = self.policy.take() {
             policy.shutdown_remote();
         }

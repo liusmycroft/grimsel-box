@@ -4,6 +4,7 @@ use std::io;
 use std::net::TcpStream;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::audit::RequestId;
 
@@ -23,8 +24,19 @@ pub(super) struct Connections {
     freed: Condvar,
 }
 
+/// Outcome of attempting to register one incoming client socket with [`Connections`].
+pub(super) enum AcquireResult {
+    /// Admission succeeded and the slot remains reserved until `Permit` drops.
+    Permit(Permit),
+    /// Admission is reversibly paused; drop this connection and keep accepting.
+    Paused,
+    /// The listener is shutting down permanently; stop accepting.
+    Stopped,
+}
+
 struct ConnectionState {
     stopped: bool,
+    paused: bool,
     sockets: Vec<Arc<SocketShutdown>>,
 }
 
@@ -34,6 +46,7 @@ impl Connections {
             max: max.max(1),
             state: Mutex::new(ConnectionState {
                 stopped: false,
+                paused: false,
                 sockets: Vec::new(),
             }),
             freed: Condvar::new(),
@@ -44,12 +57,46 @@ impl Connections {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).stopped
     }
 
+    pub(super) fn set_suspended(&self, suspended: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.paused = suspended;
+        if suspended {
+            for socket in &state.sockets {
+                socket.shutdown();
+            }
+        }
+        self.freed.notify_all();
+    }
+
+    pub(super) fn wait_active_connections_drained(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.sockets.is_empty() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, wait_result) = self
+                .freed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if wait_result.timed_out() && !state.sockets.is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn shutdown(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.stopped {
             return false;
         }
         state.stopped = true;
+        state.paused = false;
         for socket in &state.sockets {
             socket.shutdown();
         }
@@ -57,17 +104,20 @@ impl Connections {
         true
     }
 
-    fn acquire(self: &Arc<Self>, socket: SocketShutdown) -> Option<Permit> {
+    pub(super) fn acquire(self: &Arc<Self>, socket: SocketShutdown) -> AcquireResult {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while !state.stopped && state.sockets.len() == self.max {
+        while !state.stopped && !state.paused && state.sockets.len() == self.max {
             state = self.freed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         if state.stopped {
-            return None;
+            return AcquireResult::Stopped;
+        }
+        if state.paused {
+            return AcquireResult::Paused;
         }
         let socket = Arc::new(socket);
         state.sockets.push(socket.clone());
-        Some(Permit {
+        AcquireResult::Permit(Permit {
             connections: self.clone(),
             socket,
         })
@@ -75,7 +125,7 @@ impl Connections {
 }
 
 /// A registered connection whose slot remains held through terminal outcome recording.
-struct Permit {
+pub(super) struct Permit {
     connections: Arc<Connections>,
     socket: Arc<SocketShutdown>,
 }
@@ -90,7 +140,7 @@ impl Drop for Permit {
         state
             .sockets
             .retain(|socket| !Arc::ptr_eq(socket, &self.socket));
-        self.connections.freed.notify_one();
+        self.connections.freed.notify_all();
     }
 }
 
@@ -145,8 +195,13 @@ pub(super) fn accept_loop<S: Socket + Send + 'static>(
         let Ok(shutdown) = stream.shutdown_handle() else {
             continue;
         };
-        let Some(permit) = connections.acquire(shutdown) else {
-            break;
+        let permit = match connections.acquire(shutdown) {
+            AcquireResult::Permit(permit) => permit,
+            AcquireResult::Paused => {
+                drop(stream);
+                continue;
+            }
+            AcquireResult::Stopped => break,
         };
         let state = state.clone();
         if let Ok(thread) = std::thread::Builder::new().spawn(move || {
@@ -425,13 +480,19 @@ mod tests {
     #[test]
     fn limiter_caps_and_releases() {
         let limiter = Arc::new(Connections::new(2));
-        let a = limiter.acquire(idle_socket()).unwrap();
-        let b = limiter.acquire(idle_socket()).unwrap();
+        let AcquireResult::Permit(a) = limiter.acquire(idle_socket()) else {
+            panic!("first acquire must succeed");
+        };
+        let AcquireResult::Permit(b) = limiter.acquire(idle_socket()) else {
+            panic!("second acquire must succeed");
+        };
         assert_eq!(limiter.state.lock().unwrap().sockets.len(), 2);
 
         let limiter2 = limiter.clone();
         let handle = std::thread::spawn(move || {
-            let _c = limiter2.acquire(idle_socket()).unwrap();
+            let AcquireResult::Permit(_c) = limiter2.acquire(idle_socket()) else {
+                panic!("third acquire must succeed after release");
+            };
         });
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!handle.is_finished(), "third acquire must block while full");
@@ -446,7 +507,10 @@ mod tests {
     fn zero_cap_is_clamped_to_one() {
         let limiter = Arc::new(Connections::new(0));
         assert_eq!(limiter.max, 1);
-        let _permit = limiter.acquire(idle_socket()).unwrap();
+        assert!(matches!(
+            limiter.acquire(idle_socket()),
+            AcquireResult::Permit(_)
+        ));
     }
 
     #[test]
@@ -462,9 +526,11 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let connections = Arc::new(Connections::new(1));
-        let permit = connections
+        let AcquireResult::Permit(permit) = connections
             .acquire(worker_socket.shutdown_handle().unwrap())
-            .unwrap();
+        else {
+            panic!("acquire must succeed");
+        };
         assert!(connections.shutdown());
         let mut byte = [0; 1];
         assert_eq!(worker_socket.read(&mut byte).unwrap(), 0);
@@ -477,9 +543,73 @@ mod tests {
     fn shutdown_refuses_later_registration() {
         let connections = Arc::new(Connections::new(1));
         assert!(connections.shutdown());
-        assert!(connections.acquire(idle_socket()).is_none());
+        assert!(matches!(
+            connections.acquire(idle_socket()),
+            AcquireResult::Stopped
+        ));
         assert!(connections.state.lock().unwrap().sockets.is_empty());
         assert!(!connections.shutdown());
+    }
+
+    #[test]
+    fn reversible_suspend_pauses_cuts_active_sockets_and_resumes_admission() {
+        use std::io::Read;
+
+        let (mut worker_socket, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
+        worker_socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let connections = Arc::new(Connections::new(2));
+        let AcquireResult::Permit(permit) =
+            connections.acquire(worker_socket.shutdown_handle().unwrap())
+        else {
+            panic!("acquire before suspend must succeed");
+        };
+
+        connections.set_suspended(true);
+        assert!(!connections.is_stopped());
+        assert!(matches!(
+            connections.acquire(idle_socket()),
+            AcquireResult::Paused
+        ));
+        let mut byte = [0; 1];
+        assert_eq!(worker_socket.read(&mut byte).unwrap(), 0);
+        assert_eq!(client.read(&mut byte).unwrap(), 0);
+        assert!(
+            !connections.wait_active_connections_drained(Duration::from_millis(20)),
+            "drain waits until active permit drops"
+        );
+
+        drop(permit);
+        assert!(connections.wait_active_connections_drained(Duration::from_millis(200)));
+
+        connections.set_suspended(false);
+        assert!(matches!(
+            connections.acquire(idle_socket()),
+            AcquireResult::Permit(_)
+        ));
+        assert!(!connections.is_stopped());
+    }
+
+    #[test]
+    fn suspend_wakes_blocked_acquirer_with_paused_not_stopped() {
+        let limiter = Arc::new(Connections::new(1));
+        let AcquireResult::Permit(held) = limiter.acquire(idle_socket()) else {
+            panic!("first acquire must succeed");
+        };
+        let limiter2 = limiter.clone();
+        let waiter = std::thread::spawn(move || limiter2.acquire(idle_socket()));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!waiter.is_finished());
+
+        limiter.set_suspended(true);
+        assert!(matches!(waiter.join().unwrap(), AcquireResult::Paused));
+        assert!(!limiter.is_stopped());
+        drop(held);
+        assert!(limiter.wait_active_connections_drained(Duration::from_millis(200)));
     }
 
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};

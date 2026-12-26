@@ -18,6 +18,7 @@ use crate::run::telemetry::{DecisionRecorder, EffectiveDecision, ObservationCapt
 pub(super) struct MontyPep<'p> {
     pub(super) policy: ScriptPolicyInterceptor<'p>,
     pub(super) recorder: Arc<DecisionRecorder>,
+    pub(super) suspend_gate: Option<Arc<crate::run::contain::supervise::SuspendGate>>,
 }
 
 impl<'p> MontyPep<'p> {
@@ -59,6 +60,18 @@ pub(super) fn admit_and_perform(
     mut call: OsFunctionCall,
     reach: &Reach,
 ) -> Result<ExtFunctionResult, MontyException> {
+    let _op_guard = match interceptor.suspend_gate.as_ref() {
+        Some(gate) => match gate.try_enter_op() {
+            Some(guard) => Some(guard),
+            None => {
+                return Err(MontyException::new(
+                    ExcType::PermissionError,
+                    Some("workload execution is suspended by residency gate".to_string()),
+                ));
+            }
+        },
+        None => None,
+    };
     // Keep the script's spelling for error messages and reach checks.
     let spelled = call
         .fs_primary_path()
@@ -191,6 +204,17 @@ pub(super) fn admit_and_perform(
             subject.resource,
             "monty-policy",
             determined.as_ref(),
+        ));
+    }
+    if interceptor
+        .suspend_gate
+        .as_ref()
+        .is_some_and(|gate| gate.is_suspended())
+    {
+        record(permit, FsResult::Failed);
+        return Err(MontyException::new(
+            ExcType::PermissionError,
+            Some("workload execution is suspended by residency gate".to_string()),
         ));
     }
     let (result, resume_with) = perform(&call, &approved);
@@ -730,6 +754,17 @@ fn perform_rename(
         }
     };
 
+    if interceptor
+        .suspend_gate
+        .as_ref()
+        .is_some_and(|gate| gate.is_suspended())
+    {
+        record(permit, FsResult::Failed);
+        return Err(MontyException::new(
+            ExcType::PermissionError,
+            Some("workload execution is suspended by residency gate".to_string()),
+        ));
+    }
     let (result, resume_with) =
         match rename_approved(&approved_src, &approved_dst, judged_destination) {
             Ok(()) => (
@@ -949,6 +984,7 @@ mod tests {
                 GovernedBox::assigned("codex"),
             ),
             recorder: Arc::clone(&recorder),
+            suspend_gate: None,
         };
 
         let refusal = admit_and_perform(
@@ -1254,6 +1290,7 @@ mod tests {
                 GovernedBox::assigned("codex"),
             ),
             recorder: DecisionRecorder::discarding(),
+            suspend_gate: None,
         }
     }
 
@@ -1268,6 +1305,7 @@ mod tests {
                     GovernedBox::assigned("codex"),
                 ),
                 recorder: Arc::clone(&recorder),
+                suspend_gate: None,
             },
             recorder,
         )

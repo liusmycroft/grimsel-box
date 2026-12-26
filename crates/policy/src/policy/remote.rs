@@ -6,27 +6,29 @@
 //! (including four-leg rename `move_id` correlation, post-write new-file inode capture, and
 //! `nlink_after_delete`), and maintains a periodic background heartbeat thread.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dbox_proto::{
     ACTION_HTTP_REQUEST, ACTION_MCP_CALL, ACTION_NET_CONNECT, ACTION_SHELL_EXEC,
-    ACTION_SHELL_SPAWN, ACTION_WEBSOCKET_CONNECT, DecideResponse, DecisionKind, Event,
-    FS_RESPONSE_RESULT_TYPE, FileObjectMeta, HeartbeatRequest, KIND_ERROR, KIND_REQUEST,
-    KIND_RESPONSE, NodeIdentity, PRINCIPAL_TYPE, RESOURCE_TYPE, RequestEnvelope, Value,
-    build_event, clamp_len, entity_value, normalize_lexical_path,
+    ACTION_SHELL_SPAWN, ACTION_WEBSOCKET_CONNECT, AgentExecutionState, DecideResponse,
+    DecisionKind, Event, FS_RESPONSE_RESULT_TYPE, FileObjectMeta, HeartbeatControlDirective,
+    HeartbeatRequest, KIND_ERROR, KIND_REQUEST, KIND_RESPONSE, NodeIdentity, PRINCIPAL_TYPE,
+    RESOURCE_TYPE, RequestEnvelope, Value, build_event, clamp_len, entity_value,
+    normalize_lexical_path,
 };
 
-use super::SchemaStage;
+use super::{ExecutionControlHandler, SchemaStage};
 use crate::budget::{self, RuntimeCacheGrant};
 use crate::dogwood::{RequestSchema, json_value};
 use crate::outcome::Delivery;
 use crate::pdp_client::{
-    ClientError, PdpClient, PdpClientConfig, RecordError, redact_secret_tokens,
+    ClientError, PdpClient, PdpClientConfig, RecordError, is_residency_gate_blocked,
+    redact_secret_tokens,
 };
 use crate::request::{ActionRequest, FsOperation, Principal, Request, RequestId, RequestLease};
 use crate::schema::{
@@ -41,8 +43,10 @@ use crate::{
 const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_TERMINATED_TIMEOUT: Duration = Duration::from_millis(1_000);
 const MAX_IN_FLIGHT_REQUESTS: usize = 4096;
 const HEARTBEAT_MODE: &str = "grimsel-box";
+const RESIDENCY_GATE_RULE_ID: &str = "builtin:residency-gate";
 
 /// Maximum regular file size in bytes (4 MiB) streamed into `file_content_sha256` probes.
 pub(super) const MAX_HASHED_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -286,18 +290,268 @@ struct RemoteServerSchema {
     request_schema: Arc<RequestSchema>,
 }
 
+/// Maximum heartbeat polling interval once the server indicates a governed or suspended workspace.
+const GOVERNED_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct HeartbeatSignal {
+    stopped: bool,
+    wake: bool,
+}
+
+#[derive(Default)]
+struct ExecutionControlSlot {
+    handler: Option<Arc<dyn ExecutionControlHandler>>,
+    pending_directive: Option<HeartbeatControlDirective>,
+}
+
+struct ExecutionControlState {
+    residency_suspended: AtomicBool,
+    acked_fence_seq: AtomicU64,
+    current_state: Mutex<AgentExecutionState>,
+    slot: Mutex<ExecutionControlSlot>,
+}
+
+impl Default for ExecutionControlState {
+    fn default() -> Self {
+        Self {
+            residency_suspended: AtomicBool::new(false),
+            acked_fence_seq: AtomicU64::new(0),
+            current_state: Mutex::new(AgentExecutionState::Running),
+            slot: Mutex::new(ExecutionControlSlot::default()),
+        }
+    }
+}
+
+impl ExecutionControlState {
+    fn set_acked_fence(&self, fence_seq: u64) {
+        self.acked_fence_seq
+            .fetch_max(fence_seq.saturating_add(1), Ordering::AcqRel);
+    }
+
+    fn acked_fence(&self) -> Option<u64> {
+        self.acked_fence_seq
+            .load(Ordering::Acquire)
+            .checked_sub(1)
+    }
+
+    fn is_residency_suspended(&self) -> bool {
+        self.residency_suspended.load(Ordering::Acquire)
+    }
+
+    fn reported_state(&self) -> AgentExecutionState {
+        let recorded = *self
+            .current_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if recorded == AgentExecutionState::Error {
+            return AgentExecutionState::Error;
+        }
+        let handler = self
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handler
+            .clone();
+        match handler {
+            Some(handler) => handler.current_execution_state(),
+            None => recorded,
+        }
+    }
+
+    fn clear_handler(&self) {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).handler = None;
+    }
+
+    fn apply_directive(
+        &self,
+        client: &PdpClient,
+        directive: HeartbeatControlDirective,
+    ) -> bool {
+        let handler = {
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            let acked = self.acked_fence();
+            let current = *self
+                .current_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let has_pending = slot.pending_directive.is_some();
+            if acked.is_some_and(|seq| seq > directive.fence_seq) {
+                return false;
+            }
+            if acked == Some(directive.fence_seq)
+                && !has_pending
+                && (current == directive.desired_execution_state
+                    || current == AgentExecutionState::Error)
+            {
+                return false;
+            }
+            match directive.desired_execution_state {
+                AgentExecutionState::Suspended => {
+                    // Step 1: engage fail-closed residency gate before touching the handler.
+                    self.residency_suspended.store(true, Ordering::Release);
+                    client.set_residency_suspended(true);
+                    match slot.handler.clone() {
+                        Some(handler) => handler,
+                        None => {
+                            if slot
+                                .pending_directive
+                                .as_ref()
+                                .is_none_or(|old| directive.fence_seq >= old.fence_seq)
+                            {
+                                slot.pending_directive = Some(directive);
+                            }
+                            return false;
+                        }
+                    }
+                }
+                AgentExecutionState::Running => match slot.handler.clone() {
+                    Some(handler) => handler,
+                    None => {
+                        if !self.is_residency_suspended() {
+                            slot.pending_directive = None;
+                            *self
+                                .current_state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = AgentExecutionState::Running;
+                            self.set_acked_fence(directive.fence_seq);
+                            return true;
+                        }
+                        if slot
+                            .pending_directive
+                            .as_ref()
+                            .is_none_or(|old| directive.fence_seq >= old.fence_seq)
+                        {
+                            slot.pending_directive = Some(directive);
+                        }
+                        return false;
+                    }
+                },
+                AgentExecutionState::Terminated | AgentExecutionState::Error => {
+                    diagnostics::diag!(
+                        warning,
+                        "ignoring unsupported desired execution state {:?} at fence {}",
+                        directive.desired_execution_state,
+                        directive.fence_seq
+                    );
+                    return false;
+                }
+            }
+        };
+
+        match directive.desired_execution_state {
+            AgentExecutionState::Suspended => {
+                match handler.apply_execution_state(
+                    AgentExecutionState::Suspended,
+                    directive.fence_seq,
+                ) {
+                    Ok(actual) => {
+                        let keep_suspended = actual != AgentExecutionState::Running;
+                        self.residency_suspended
+                            .store(keep_suspended, Ordering::Release);
+                        client.set_residency_suspended(keep_suspended);
+                        *self
+                            .current_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = actual;
+                        self.set_acked_fence(directive.fence_seq);
+                        true
+                    }
+                    Err(err) => {
+                        diagnostics::diag!(
+                            warning,
+                            "execution control failed to suspend at fence {}: {err}",
+                            directive.fence_seq
+                        );
+                        self.residency_suspended.store(true, Ordering::Release);
+                        client.set_residency_suspended(true);
+                        *self
+                            .current_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = AgentExecutionState::Error;
+                        self.set_acked_fence(directive.fence_seq);
+                        true
+                    }
+                }
+            }
+            AgentExecutionState::Running => {
+                match handler
+                    .apply_execution_state(AgentExecutionState::Running, directive.fence_seq)
+                {
+                    Ok(AgentExecutionState::Running) => {
+                        *self
+                            .current_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = AgentExecutionState::Running;
+                        self.set_acked_fence(directive.fence_seq);
+                        self.residency_suspended.store(false, Ordering::Release);
+                        client.set_residency_suspended(false);
+                        if let Err(err) = client.flush_pending_records_now() {
+                            diagnostics::diag!(
+                                warning,
+                                "failed to replay pending audit records after resume: {}",
+                                client.redact(&err.to_string())
+                            );
+                        }
+                        true
+                    }
+                    Ok(other) => {
+                        diagnostics::diag!(
+                            warning,
+                            "execution control returned unexpected state {other:?} on resume at fence {}",
+                            directive.fence_seq
+                        );
+                        self.residency_suspended.store(true, Ordering::Release);
+                        client.set_residency_suspended(true);
+                        *self
+                            .current_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = AgentExecutionState::Error;
+                        self.set_acked_fence(directive.fence_seq);
+                        true
+                    }
+                    Err(err) => {
+                        diagnostics::diag!(
+                            warning,
+                            "execution control failed to resume at fence {}: {err}",
+                            directive.fence_seq
+                        );
+                        self.residency_suspended.store(true, Ordering::Release);
+                        client.set_residency_suspended(true);
+                        *self
+                            .current_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = AgentExecutionState::Error;
+                        self.set_acked_fence(directive.fence_seq);
+                        true
+                    }
+                }
+            }
+            AgentExecutionState::Terminated | AgentExecutionState::Error => false,
+        }
+    }
+}
+
 /// Remote policy authority delegating decisions, history recording, IFC, and heartbeats to
 /// `grimsel`.
 pub(super) struct RemoteAuthority {
     client: PdpClient,
     identity: NodeIdentity,
+    instance_id: String,
+    host: Option<String>,
+    pid: Option<u32>,
+    conversation_id: Option<String>,
+    workload: Option<String>,
     request_scope: Arc<()>,
     in_flight: Arc<Mutex<InFlightTable>>,
     mcp_schemas: RwLock<BTreeMap<String, Arc<RemoteServerSchema>>>,
+    host_mount_roots: RwLock<Option<(Vec<String>, Vec<String>)>>,
     log_only: bool,
     generations: Arc<PolicyGenerations>,
-    heartbeat_stop: Arc<(Mutex<bool>, Condvar)>,
+    exec_state: Arc<ExecutionControlState>,
+    heartbeat_signal: Arc<(Mutex<HeartbeatSignal>, Condvar)>,
     heartbeat_thread: Mutex<Option<JoinHandle<()>>>,
+    shutdown_done: AtomicBool,
 }
 
 impl RemoteAuthority {
@@ -338,28 +592,50 @@ impl RemoteAuthority {
         client.set_delegation_token(config.delegation_token);
         client.set_task_id(config.task_id);
 
+        let instance_id = format!("gbox-{}-{:016x}", std::process::id(), client.instance_nonce());
+        let host = detect_hostname();
+        let pid = Some(std::process::id());
         let generations = Arc::new(PolicyGenerations::default());
-        let heartbeat_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let exec_state = Arc::new(ExecutionControlState::default());
+        let heartbeat_signal = Arc::new((Mutex::new(HeartbeatSignal::default()), Condvar::new()));
+        {
+            let wake_signal = Arc::clone(&heartbeat_signal);
+            client.set_residency_gate_wake(Arc::new(move || {
+                wake_heartbeat_signal(&wake_signal);
+            }));
+        }
         let heartbeat_thread = spawn_heartbeat_thread(
             client.clone(),
             identity.clone(),
-            config.conversation_id,
-            config.workload,
+            instance_id.clone(),
+            host.clone(),
+            pid,
+            config.conversation_id.clone(),
+            config.workload.clone(),
             config.heartbeat_interval,
             Arc::clone(&generations),
-            Arc::clone(&heartbeat_stop),
+            Arc::clone(&exec_state),
+            Arc::clone(&heartbeat_signal),
         );
 
         Ok(Self {
             client,
             identity,
+            instance_id,
+            host,
+            pid,
+            conversation_id: config.conversation_id,
+            workload: config.workload,
             request_scope: Arc::new(()),
             in_flight: Arc::new(Mutex::new(InFlightTable::default())),
             mcp_schemas: RwLock::new(BTreeMap::new()),
+            host_mount_roots: RwLock::new(None),
             log_only: false,
             generations,
-            heartbeat_stop,
+            exec_state,
+            heartbeat_signal,
             heartbeat_thread: Mutex::new(heartbeat_thread),
+            shutdown_done: AtomicBool::new(false),
         })
     }
 
@@ -380,11 +656,99 @@ impl RemoteAuthority {
             .len()
     }
 
-    pub(super) fn shutdown(&self) {
-        let (lock, cvar) = &*self.heartbeat_stop;
+    pub(super) fn is_residency_suspended(&self) -> bool {
+        self.exec_state.is_residency_suspended()
+    }
+
+    pub(super) fn set_execution_control_handler(&self, handler: Arc<dyn ExecutionControlHandler>) {
+        let pending = {
+            let mut slot = self
+                .exec_state
+                .slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.handler = Some(handler);
+            slot.pending_directive.take()
+        };
+        if let Some(directive) = pending
+            && self.exec_state.apply_directive(&self.client, directive)
         {
-            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *stopped = true;
+            wake_heartbeat_signal(&self.heartbeat_signal);
+        }
+    }
+
+    pub(super) fn set_host_mount_roots(
+        &self,
+        readable_mounts: Vec<String>,
+        writable_mounts: Vec<String>,
+    ) {
+        let readable = normalize_mount_roots(readable_mounts);
+        let writable = normalize_mount_roots(writable_mounts);
+        *self
+            .host_mount_roots
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some((readable, writable));
+    }
+
+    fn shell_spawn_mount_envelope(&self) -> Option<RequestEnvelope> {
+        let (readable, writable) = self
+            .host_mount_roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        Some(RequestEnvelope {
+            readable_mounts: Some(readable),
+            writable_mounts: Some(writable),
+            ..Default::default()
+        })
+    }
+
+    pub(super) fn wait_in_flight_drained(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let empty = {
+                let table = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                table.entries.is_empty() && table.reserved == 0
+            };
+            if empty {
+                return true;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(2)));
+        }
+    }
+
+    fn wake_heartbeat(&self) {
+        wake_heartbeat_signal(&self.heartbeat_signal);
+    }
+
+    fn maybe_wake_for_residency_gate_response(&self, resp: &DecideResponse) {
+        let hit_gate = resp
+            .determining_policies
+            .iter()
+            .any(|info| info.id == RESIDENCY_GATE_RULE_ID)
+            || resp
+                .errors
+                .iter()
+                .any(|err| err.contains(dbox_proto::error_code::RESIDENCY_GATE_BLOCKED));
+        if hit_gate {
+            self.wake_heartbeat();
+        }
+    }
+
+    pub(super) fn shutdown(&self) {
+        if self.shutdown_done.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (lock, cvar) = &*self.heartbeat_signal;
+        {
+            let mut signal = lock.lock().unwrap_or_else(|e| e.into_inner());
+            signal.stopped = true;
             cvar.notify_all();
         }
         let handle = self
@@ -395,7 +759,33 @@ impl RemoteAuthority {
         if let Some(handle) = handle {
             let _ = handle.join();
         }
+        self.client.clear_residency_gate_wake();
         self.client.flush_indeterminate(SHUTDOWN_FLUSH_TIMEOUT);
+        let req = HeartbeatRequest {
+            agent_id: self.identity.agent_id.clone(),
+            group_id: self.identity.group_id.clone(),
+            instance_id: Some(self.instance_id.clone()),
+            mode: HEARTBEAT_MODE.to_string(),
+            host: self.host.clone(),
+            pid: self.pid,
+            conversation_id: self.conversation_id.clone(),
+            workload: self.workload.clone(),
+            policy_generation: self.generations.evaluated(),
+            labels: BTreeMap::new(),
+            execution_state: Some(AgentExecutionState::Terminated),
+            acked_fence_seq: self.exec_state.acked_fence(),
+        };
+        if let Err(err) = self
+            .client
+            .send_heartbeat_with_timeout(&req, SHUTDOWN_TERMINATED_TIMEOUT)
+        {
+            diagnostics::diag!(
+                warning,
+                "failed to send terminal grimsel heartbeat: {}",
+                self.client.redact(&err.to_string())
+            );
+        }
+        self.exec_state.clear_handler();
     }
 
     pub(super) fn next_request_id(&self, prefix: &str) -> String {
@@ -446,6 +836,18 @@ impl RemoteAuthority {
         override_envelope: Option<RequestEnvelope>,
         linked_source_move_id: Option<String>,
     ) -> (Decision, Option<RequestId>, Option<RuntimeCacheGrant>) {
+        if self.exec_state.is_residency_suspended() {
+            return (
+                Decision::Deny {
+                    reason: DenyReason::Forbidden,
+                    rule: RuleId::from_engine(RESIDENCY_GATE_RULE_ID.to_string()),
+                    attribution: Vec::new(),
+                    resource: String::new(),
+                },
+                None,
+                None,
+            );
+        }
         // Only filesystem requests carry host-path, inode, nlink, or rename-correlation metadata
         // across `decide` -> `record`; non-filesystem requests (such as DNS `Connect`, `Http`,
         // `McpCall`, `ShellExec`, `ShellSpawn`) must never consume `InFlightTable` capacity.
@@ -481,7 +883,15 @@ impl RemoteAuthority {
         }
 
         let envelope = match override_envelope {
-            Some(explicit) => {
+            Some(mut explicit) => {
+                if let Some(derived) = derived_envelope {
+                    if explicit.readable_mounts.is_none() {
+                        explicit.readable_mounts = derived.readable_mounts;
+                    }
+                    if explicit.writable_mounts.is_none() {
+                        explicit.writable_mounts = derived.writable_mounts;
+                    }
+                }
                 if let Some(ref mut entry) = in_flight {
                     if explicit.move_id.is_some() {
                         entry.file_meta = explicit.file_meta;
@@ -502,9 +912,11 @@ impl RemoteAuthority {
             .decide_with_envelope_until(&event, envelope, deadline)
         {
             Ok(resp) => {
+                self.maybe_wake_for_residency_gate_response(&resp);
                 let grant = (resp.ro_runtime_cacheable
                     && resp.decision == DecisionKind::Allow
-                    && resp.errors.is_empty())
+                    && resp.errors.is_empty()
+                    && !self.exec_state.is_residency_suspended())
                 .then(|| RuntimeCacheGrant {
                     generation: resp.generation,
                     policy_hash: resp.policy_hash.clone(),
@@ -523,6 +935,9 @@ impl RemoteAuthority {
                 (decision, request_id, grant)
             }
             Err(err) => {
+                if is_residency_gate_blocked(&err) {
+                    self.wake_heartbeat();
+                }
                 if deadline.is_some() && matches!(err, ClientError::Timeout(_)) {
                     budget::note_timeout();
                 }
@@ -595,9 +1010,14 @@ impl RemoteAuthority {
             budget::call_deadline(),
         ) {
             Ok(_) => Ok(()),
-            Err(RecordError::Buffered(err)) => Err(PolicyError::OutcomeKept(
-                self.client.redact(&err.to_string()),
-            )),
+            Err(RecordError::Buffered(err)) => {
+                if is_residency_gate_blocked(&err) {
+                    self.wake_heartbeat();
+                }
+                Err(PolicyError::OutcomeKept(
+                    self.client.redact(&err.to_string()),
+                ))
+            }
             Err(RecordError::QueueOverflow(err)) => Err(PolicyError::Evaluation(format!(
                 "remote audit queue overflow; outcome dropped: {}",
                 self.client.redact(&err.to_string())
@@ -810,12 +1230,24 @@ impl RemoteAuthority {
             None,
         );
 
+        if self.exec_state.is_residency_suspended() {
+            return (
+                Decision::Deny {
+                    reason: DenyReason::Forbidden,
+                    rule: RuleId::from_engine(RESIDENCY_GATE_RULE_ID.to_string()),
+                    attribution: Vec::new(),
+                    resource: String::new(),
+                },
+                None,
+            );
+        }
         let deadline = budget::call_deadline();
         match self
             .client
             .decide_with_envelope_until(&event, None, deadline)
         {
             Ok(resp) => {
+                self.maybe_wake_for_residency_gate_response(&resp);
                 let (decision, request_id) =
                     self.map_decide_response(resp, remote_request_id, None, None);
                 let pending = request_id.filter(|_| decision.is_allow()).map(|id| {
@@ -824,6 +1256,9 @@ impl RemoteAuthority {
                 (decision, pending)
             }
             Err(err) => {
+                if is_residency_gate_blocked(&err) {
+                    self.wake_heartbeat();
+                }
                 if deadline.is_some() && matches!(err, ClientError::Timeout(_)) {
                     budget::note_timeout();
                 }
@@ -913,9 +1348,14 @@ impl RemoteAuthority {
             .record_with_envelope_detailed_until(&event, None, budget::call_deadline())
         {
             Ok(_) => Ok(()),
-            Err(RecordError::Buffered(err)) => Err(PolicyError::OutcomeKept(
-                self.client.redact(&err.to_string()),
-            )),
+            Err(RecordError::Buffered(err)) => {
+                if is_residency_gate_blocked(&err) {
+                    self.wake_heartbeat();
+                }
+                Err(PolicyError::OutcomeKept(
+                    self.client.redact(&err.to_string()),
+                ))
+            }
             Err(RecordError::QueueOverflow(err)) => Err(PolicyError::Evaluation(format!(
                 "remote audit queue overflow; outcome dropped: {}",
                 self.client.redact(&err.to_string())
@@ -1229,6 +1669,7 @@ impl RemoteAuthority {
                     ));
                 }
                 fields.extend(argument_fields(args));
+                envelope = self.shell_spawn_mount_envelope();
                 (ACTION_SHELL_SPAWN, fields)
             }
         };
@@ -1499,7 +1940,7 @@ impl RemoteAuthority {
                     &inputs,
                     Some(&outputs),
                 );
-                (event, None, false)
+                (event, self.shell_spawn_mount_envelope(), false)
             }
             Outcome::Mcp {
                 server,
@@ -1590,6 +2031,25 @@ fn build_tool_event(
 
 pub(super) fn normalize_fs_path(raw: &str) -> Result<String, String> {
     normalize_lexical_path(raw)
+}
+
+fn normalize_mount_roots(mounts: Vec<String>) -> Vec<String> {
+    let mut normalized = BTreeSet::new();
+    for raw in mounts {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match normalize_lexical_path(trimmed) {
+            Ok(path) => {
+                normalized.insert(path);
+            }
+            Err(_) => {
+                normalized.insert(trimmed.to_string());
+            }
+        }
+    }
+    normalized.into_iter().collect()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1854,25 +2314,35 @@ fn detect_hostname() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn wake_heartbeat_signal(signal: &(Mutex<HeartbeatSignal>, Condvar)) {
+    let (lock, cvar) = signal;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    state.wake = true;
+    cvar.notify_one();
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_heartbeat_thread(
     client: PdpClient,
     identity: NodeIdentity,
+    instance_id: String,
+    host: Option<String>,
+    pid: Option<u32>,
     conversation_id: Option<String>,
     workload: Option<String>,
     interval: Duration,
     generations: Arc<PolicyGenerations>,
-    stop: Arc<(Mutex<bool>, Condvar)>,
+    exec_state: Arc<ExecutionControlState>,
+    signal: Arc<(Mutex<HeartbeatSignal>, Condvar)>,
 ) -> Option<JoinHandle<()>> {
-    let host = detect_hostname();
-    let pid = Some(std::process::id());
     match thread::Builder::new()
         .name("grimsel-box-heartbeat".to_string())
         .spawn(move || {
-            let send_once = || {
+            let send_once = |prev_tightened: bool| -> (bool, bool) {
                 let req = HeartbeatRequest {
                     agent_id: identity.agent_id.clone(),
                     group_id: identity.group_id.clone(),
-                    instance_id: None,
+                    instance_id: Some(instance_id.clone()),
                     mode: HEARTBEAT_MODE.to_string(),
                     host: host.clone(),
                     pid,
@@ -1880,31 +2350,56 @@ fn spawn_heartbeat_thread(
                     workload: workload.clone(),
                     policy_generation: generations.evaluated(),
                     labels: BTreeMap::new(),
+                    execution_state: Some(exec_state.reported_state()),
+                    acked_fence_seq: exec_state.acked_fence(),
                 };
                 match client.send_heartbeat(&req) {
-                    Ok(resp) => generations.record_server(resp.current_generation),
+                    Ok(resp) => {
+                        generations.record_server(resp.current_generation);
+                        let governed = resp.control.is_some();
+                        let send_now = resp
+                            .control
+                            .is_some_and(|directive| exec_state.apply_directive(&client, directive));
+                        let tightened = governed || exec_state.is_residency_suspended();
+                        (send_now, tightened)
+                    }
                     Err(err) => {
                         let err_msg = client.redact(&err.to_string());
                         diagnostics::diag!(warning, "remote grimsel heartbeat failed: {err_msg}");
+                        (false, prev_tightened || exec_state.is_residency_suspended())
                     }
                 }
             };
 
-            send_once();
+            let (mut send_immediately, mut tightened) = send_once(false);
 
-            let (lock, cvar) = &*stop;
-            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !*stopped {
-                let (guard, _) = cvar
-                    .wait_timeout(stopped, interval)
-                    .unwrap_or_else(|e| e.into_inner());
-                stopped = guard;
-                if *stopped {
+            let (lock, cvar) = &*signal;
+            loop {
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if state.stopped {
                     break;
                 }
-                drop(stopped);
-                send_once();
-                stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if send_immediately || state.wake {
+                    state.wake = false;
+                    drop(state);
+                    (send_immediately, tightened) = send_once(tightened);
+                    continue;
+                }
+                let effective_interval = if tightened {
+                    interval.min(GOVERNED_HEARTBEAT_INTERVAL)
+                } else {
+                    interval
+                };
+                let (guard, _) = cvar
+                    .wait_timeout(state, effective_interval)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                if state.stopped {
+                    break;
+                }
+                state.wake = false;
+                drop(state);
+                (send_immediately, tightened) = send_once(tightened);
             }
         }) {
         Ok(handle) => Some(handle),
@@ -5570,6 +6065,572 @@ pub(crate) mod tests {
             assert_eq!(fifo_env.file_meta, Some(fifo_meta));
             assert!(fifo_env.file_content_sha256.is_none());
             assert!(!fifo_env.file_hash_drift_unverifiable);
+        }
+    }
+
+    struct RecordingExecHandler {
+        state: Mutex<AgentExecutionState>,
+        calls: Mutex<Vec<(AgentExecutionState, u64)>>,
+        fail_suspend: AtomicBool,
+    }
+
+    impl RecordingExecHandler {
+        fn new(fail_suspend: bool) -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(AgentExecutionState::Running),
+                calls: Mutex::new(Vec::new()),
+                fail_suspend: AtomicBool::new(fail_suspend),
+            })
+        }
+
+        fn calls(&self) -> Vec<(AgentExecutionState, u64)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl ExecutionControlHandler for RecordingExecHandler {
+        fn apply_execution_state(
+            &self,
+            desired: AgentExecutionState,
+            fence_seq: u64,
+        ) -> Result<AgentExecutionState, String> {
+            self.calls.lock().unwrap().push((desired, fence_seq));
+            if desired == AgentExecutionState::Suspended && self.fail_suspend.load(Ordering::Acquire)
+            {
+                return Err("synthetic freeze failure".to_string());
+            }
+            *self.state.lock().unwrap() = desired;
+            Ok(desired)
+        }
+
+        fn current_execution_state(&self) -> AgentExecutionState {
+            *self.state.lock().unwrap()
+        }
+    }
+
+    fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        cond()
+    }
+
+    #[test]
+    fn heartbeat_control_suspends_pauses_retries_replays_fifo_and_terminates() {
+        let desired = Arc::new(Mutex::new((
+            AgentExecutionState::Running,
+            1u64,
+            dbox_proto::WorkspacePlaneMode::PublicActive,
+        )));
+        let gate_records = Arc::new(AtomicBool::new(false));
+        let replayed_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let record_attempts_while_gated = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let desired_bg = Arc::clone(&desired);
+        let gate_bg = Arc::clone(&gate_records);
+        let replayed_bg = Arc::clone(&replayed_paths);
+        let attempts_bg = Arc::clone(&record_attempts_while_gated);
+        let grimsel = MockGrimsel::start(move |line, body| {
+            if line.starts_with("POST /v1/agents/heartbeat") {
+                let (state, fence, mode) = *desired_bg.lock().unwrap();
+                let resp = dbox_proto::HeartbeatResponse {
+                    ok: true,
+                    server_ts_ns: 100,
+                    current_generation: 1,
+                    control: Some(HeartbeatControlDirective {
+                        desired_execution_state: state,
+                        fence_seq: fence,
+                        workspace_mode: mode,
+                    }),
+                };
+                (
+                    "200 OK",
+                    serde_json::to_string(&resp).expect("serialize heartbeat"),
+                )
+            } else if line.starts_with("POST /v1/record") {
+                if gate_bg.load(Ordering::Acquire) {
+                    attempts_bg.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "403 Forbidden",
+                        format!(
+                            r#"{{"error":{{"code":"{}","message":"gated","details":[]}}}}"#,
+                            dbox_proto::error_code::RESIDENCY_GATE_BLOCKED
+                        ),
+                    )
+                } else {
+                    let path = dbox_proto::event_from_json(&body["event"], 0)
+                        .ok()
+                        .and_then(|ev| {
+                            ev.field_path(&["input".into(), "path".into()]).cloned()
+                        })
+                        .and_then(|v| match v {
+                            Value::String(s) => Some(s),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    replayed_bg.lock().unwrap().push(path);
+                    ("200 OK", RECORDED_BODY.to_string())
+                }
+            } else {
+                default_mock_handler(line, body)
+            }
+        });
+
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-pub", "ws-secret");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let handler = RecordingExecHandler::new(false);
+        engine.set_execution_control_handler(Arc::clone(&handler) as Arc<dyn ExecutionControlHandler>);
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            grimsel
+                .requests()
+                .iter()
+                .any(|(l, _)| l.starts_with("POST /v1/agents/heartbeat"))
+        }));
+        let first_instance_id = grimsel
+            .requests()
+            .into_iter()
+            .find(|(l, _)| l.starts_with("POST /v1/agents/heartbeat"))
+            .and_then(|(_, b)| b["instance_id"].as_str().map(str::to_owned))
+            .expect("instance_id reported");
+        let expected_prefix = format!("gbox-{}-", std::process::id());
+        assert!(
+            first_instance_id.starts_with(&expected_prefix)
+                && first_instance_id.len() == expected_prefix.len() + 16,
+            "unexpected instance_id format: {first_instance_id}"
+        );
+
+        // Engage server gate and request Suspended(fence=7). A 403 RESIDENCY_GATE_BLOCKED on
+        // /v1/record must buffer the record and wake the heartbeat thread without waiting 60s.
+        gate_records.store(true, Ordering::Release);
+        *desired.lock().unwrap() = (
+            AgentExecutionState::Suspended,
+            7,
+            dbox_proto::WorkspacePlaneMode::EnteringPrivate,
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file1 = tmp.path().join("first.txt");
+        let file2 = tmp.path().join("second.txt");
+        let approved1 = ApprovedPath::under_home(file1.clone(), Some(tmp.path()));
+        let approved2 = ApprovedPath::under_home(file2.clone(), Some(tmp.path()));
+        let (dec1, rid1) = engine.decide(
+            &GovernedBox::assigned("ws-secret"),
+            &Principal::agent(),
+            &Request::Fs {
+                path: &approved1,
+                operation: FsOperation::ReadContent,
+            },
+        );
+        assert!(dec1.is_allow());
+        let res1 = engine.record(
+            &GovernedBox::assigned("ws-secret"),
+            &Principal::agent(),
+            &rid1.expect("rid1"),
+            &Outcome::Fs {
+                path: &file1,
+                operation: FsOperation::ReadContent,
+                result: FsResult::Completed,
+            },
+        );
+        assert!(
+            matches!(res1, Err(PolicyError::OutcomeKept(_))),
+            "403 RESIDENCY_GATE_BLOCKED must buffer outcome: {res1:?}"
+        );
+
+        // Heartbeat thread must wake immediately, invoke handler, and send acked_fence_seq=7.
+        assert!(wait_until(Duration::from_secs(2), || {
+            engine.is_residency_suspended()
+                && handler
+                    .calls()
+                    .contains(&(AgentExecutionState::Suspended, 7))
+                && grimsel.requests().iter().any(|(l, b)| {
+                    l.starts_with("POST /v1/agents/heartbeat")
+                        && b["execution_state"] == "suspended"
+                        && b["acked_fence_seq"] == 7
+                })
+        }));
+
+        // While suspended, new records buffer locally without hitting /v1/record.
+        let attempts_at_suspend = record_attempts_while_gated.load(Ordering::SeqCst);
+        let crate::policy::AuthorityBackend::Remote(ref remote) = engine.authority else {
+            panic!("expected remote authority");
+        };
+        let second_ev = build_event(
+            &NodeIdentity::new("agent-pub", "ws-secret"),
+            dbox_proto::ACTION_FS_READ,
+            KIND_RESPONSE,
+            "req-second",
+            &[("path", Value::String("~/second.txt".to_string()))],
+            None,
+        );
+        let buffered2 = remote
+            .client
+            .record_with_envelope_detailed(&second_ev, None)
+            .expect_err("buffered while suspended");
+        assert!(buffered2.is_buffered());
+        assert_eq!(
+            record_attempts_while_gated.load(Ordering::SeqCst),
+            attempts_at_suspend,
+            "suspended client must pause /v1/record retries"
+        );
+        assert_eq!(approved2.reported(), "~/second.txt");
+
+        // Resume Running(fence=8): pending queue must replay strictly FIFO without waiting 60s.
+        gate_records.store(false, Ordering::Release);
+        *desired.lock().unwrap() = (
+            AgentExecutionState::Running,
+            8,
+            dbox_proto::WorkspacePlaneMode::PublicActive,
+        );
+        remote.wake_heartbeat();
+        assert!(wait_until(Duration::from_secs(2), || {
+            !engine.is_residency_suspended()
+                && replayed_paths.lock().unwrap().len() == 2
+                && grimsel.requests().iter().any(|(l, b)| {
+                    l.starts_with("POST /v1/agents/heartbeat")
+                        && b["execution_state"] == "running"
+                        && b["acked_fence_seq"] == 8
+                })
+        }));
+        assert_eq!(
+            *replayed_paths.lock().unwrap(),
+            vec!["~/first.txt".to_string(), "~/second.txt".to_string()],
+            "pending records must replay strictly FIFO"
+        );
+
+        // Shutdown sends exactly one Terminated heartbeat with the same instance_id.
+        engine.shutdown_remote();
+        engine.shutdown_remote();
+        let terminated: Vec<_> = grimsel
+            .requests()
+            .into_iter()
+            .filter(|(l, b)| {
+                l.starts_with("POST /v1/agents/heartbeat")
+                    && b["execution_state"] == "terminated"
+            })
+            .collect();
+        assert_eq!(terminated.len(), 1);
+        assert_eq!(
+            terminated[0].1["instance_id"].as_str(),
+            Some(first_instance_id.as_str())
+        );
+    }
+
+    #[test]
+    fn pending_directive_and_builtin_residency_gate_and_handler_error_paths() {
+        // 1. Directive arriving before handler registration is replayed synchronously on register.
+        let grimsel = MockGrimsel::start(|line, body| {
+            if line.starts_with("POST /v1/agents/heartbeat") {
+                let resp = dbox_proto::HeartbeatResponse {
+                    ok: true,
+                    server_ts_ns: 100,
+                    current_generation: 1,
+                    control: Some(HeartbeatControlDirective {
+                        desired_execution_state: AgentExecutionState::Suspended,
+                        fence_seq: 3,
+                        workspace_mode: dbox_proto::WorkspacePlaneMode::EnteringPrivate,
+                    }),
+                };
+                (
+                    "200 OK",
+                    serde_json::to_string(&resp).expect("serialize heartbeat"),
+                )
+            } else {
+                default_mock_handler(line, body)
+            }
+        });
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-early", "ws-secret");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        assert!(wait_until(Duration::from_secs(2), || {
+            engine.is_residency_suspended()
+        }));
+        let handler = RecordingExecHandler::new(true);
+        engine.set_execution_control_handler(Arc::clone(&handler) as Arc<dyn ExecutionControlHandler>);
+        assert_eq!(handler.calls(), vec![(AgentExecutionState::Suspended, 3)]);
+        assert!(engine.is_residency_suspended());
+        assert!(wait_until(Duration::from_secs(2), || {
+            grimsel.requests().iter().any(|(l, b)| {
+                l.starts_with("POST /v1/agents/heartbeat")
+                    && b["execution_state"] == "error"
+                    && b["acked_fence_seq"] == 3
+            })
+        }));
+        engine.shutdown_remote();
+
+        // 2. decide_with_grant receiving builtin:residency-gate wakes heartbeat immediately.
+        let gate_grimsel = MockGrimsel::start(|line, body| {
+            if line.starts_with("POST /v1/decide") {
+                (
+                    "200 OK",
+                    r#"{"decision":"deny","ts_ns":1,"request_id":"req-g","generation":1,"policy_hash":"h","determining_policies":[{"id":"builtin:residency-gate","revision":"1"}],"errors":["RESIDENCY_GATE_BLOCKED"]}"#.to_string(),
+                )
+            } else if line.starts_with("POST /v1/agents/heartbeat") {
+                let resp = dbox_proto::HeartbeatResponse {
+                    ok: true,
+                    server_ts_ns: 100,
+                    current_generation: 1,
+                    ..Default::default()
+                };
+                ("200 OK", serde_json::to_string(&resp).unwrap())
+            } else {
+                default_mock_handler(line, body)
+            }
+        });
+        let mut cfg = RemoteGrimselConfig::new(gate_grimsel.url(), "agent-gate", "ws-secret");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        assert!(wait_until(Duration::from_secs(2), || {
+            gate_grimsel
+                .requests()
+                .iter()
+                .filter(|(l, _)| l.starts_with("POST /v1/agents/heartbeat"))
+                .count()
+                >= 1
+        }));
+        let before = gate_grimsel
+            .requests()
+            .iter()
+            .filter(|(l, _)| l.starts_with("POST /v1/agents/heartbeat"))
+            .count();
+        let (dec, _) = engine.decide(
+            &GovernedBox::assigned("ws-secret"),
+            &Principal::agent(),
+            &Request::Connect {
+                host: "example.com",
+                ip: None,
+                port: 443,
+            },
+        );
+        assert!(!dec.is_allow());
+        assert!(wait_until(Duration::from_secs(2), || {
+            gate_grimsel
+                .requests()
+                .iter()
+                .filter(|(l, _)| l.starts_with("POST /v1/agents/heartbeat"))
+                .count()
+                > before
+        }));
+        engine.shutdown_remote();
+    }
+
+    #[test]
+    fn shell_spawn_reports_normalized_host_mount_roots() {
+        let grimsel = MockGrimsel::start(default_mock_handler);
+        let mut cfg = RemoteGrimselConfig::new(grimsel.url(), "agent-mounts", "ws-secret");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        engine.set_host_mount_roots(
+            vec![
+                "/usr/bin".to_string(),
+                "/srv/ro/../ro/data".to_string(),
+                "/usr/bin".to_string(),
+                "   ".to_string(),
+            ],
+            vec![
+                "/srv/work/./out".to_string(),
+                "/srv/work/out".to_string(),
+            ],
+        );
+
+        let (dec, rid) = engine.decide(
+            &GovernedBox::assigned("ws-secret"),
+            &Principal::agent(),
+            &Request::ShellSpawn {
+                command: "ls /srv/work/out",
+                program: "ls",
+                program_path: "/usr/bin/ls",
+                credential_reads: &[],
+                args: &["/srv/work/out".to_string()],
+                cwd: "/srv/work/out",
+            },
+        );
+        assert!(dec.is_allow());
+        engine
+            .record(
+                &GovernedBox::assigned("ws-secret"),
+                &Principal::agent(),
+                &rid.expect("rid"),
+                &Outcome::ShellSpawn {
+                    command: "ls /srv/work/out",
+                    program: "ls",
+                    program_path: "/usr/bin/ls",
+                    credential_reads: &[],
+                    args: &["/srv/work/out".to_string()],
+                    cwd: "/srv/work/out",
+                    status: 0,
+                },
+            )
+            .expect("record shell spawn");
+
+        let reqs = grimsel.requests();
+        let decide_body = reqs
+            .iter()
+            .find(|(l, _)| l.starts_with("POST /v1/decide"))
+            .map(|(_, b)| b)
+            .expect("decide request");
+        assert_eq!(
+            decide_body["envelope"]["readable_mounts"],
+            serde_json::json!(["/srv/ro/data", "/usr/bin"])
+        );
+        assert_eq!(
+            decide_body["envelope"]["writable_mounts"],
+            serde_json::json!(["/srv/work/out"])
+        );
+
+        let record_body = reqs
+            .iter()
+            .find(|(l, _)| l.starts_with("POST /v1/record"))
+            .map(|(_, b)| b)
+            .expect("record request");
+        assert_eq!(
+            record_body["envelope"]["readable_mounts"],
+            serde_json::json!(["/srv/ro/data", "/usr/bin"])
+        );
+        assert_eq!(
+            record_body["envelope"]["writable_mounts"],
+            serde_json::json!(["/srv/work/out"])
+        );
+        engine.shutdown_remote();
+    }
+
+    #[test]
+    fn heartbeat_tightens_when_control_present_and_keeps_interval_when_unmanaged() {
+        // 1. Governed workspace (`control: Some(...)`) tightens a 10s interval down to <= 1s, and
+        //    stays tightened while Suspended even if a subsequent response omits `control`.
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_bg = Arc::clone(&count);
+        let governed_grimsel = MockGrimsel::start(move |line, body| {
+            if line.starts_with("POST /v1/agents/heartbeat") {
+                let n = count_bg.fetch_add(1, Ordering::SeqCst);
+                let control = (n == 0).then_some(HeartbeatControlDirective {
+                    desired_execution_state: AgentExecutionState::Suspended,
+                    fence_seq: 1,
+                    workspace_mode: dbox_proto::WorkspacePlaneMode::EnteringPrivate,
+                });
+                let resp = dbox_proto::HeartbeatResponse {
+                    ok: true,
+                    server_ts_ns: 100,
+                    current_generation: 1,
+                    control,
+                };
+                ("200 OK", serde_json::to_string(&resp).unwrap())
+            } else {
+                default_mock_handler(line, body)
+            }
+        });
+        let mut cfg = RemoteGrimselConfig::new(governed_grimsel.url(), "agent-gov", "ws-secret");
+        cfg.heartbeat_interval = Duration::from_secs(10);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let handler = RecordingExecHandler::new(false);
+        engine.set_execution_control_handler(handler);
+        assert!(
+            wait_until(Duration::from_millis(2500), || {
+                count.load(Ordering::SeqCst) >= 3
+            }),
+            "governed/suspended heartbeat must tighten to <= 1s, saw {} beats",
+            count.load(Ordering::SeqCst)
+        );
+        engine.shutdown_remote();
+
+        // 2. Unmanaged workspace (`control: None`, Running) keeps the configured 10s interval.
+        let unmanaged_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unmanaged_bg = Arc::clone(&unmanaged_count);
+        let unmanaged_grimsel = MockGrimsel::start(move |line, body| {
+            if line.starts_with("POST /v1/agents/heartbeat") {
+                unmanaged_bg.fetch_add(1, Ordering::SeqCst);
+                let resp = dbox_proto::HeartbeatResponse {
+                    ok: true,
+                    server_ts_ns: 100,
+                    current_generation: 1,
+                    ..Default::default()
+                };
+                ("200 OK", serde_json::to_string(&resp).unwrap())
+            } else {
+                default_mock_handler(line, body)
+            }
+        });
+        let mut cfg =
+            RemoteGrimselConfig::new(unmanaged_grimsel.url(), "agent-unmanaged", "ws-secret");
+        cfg.heartbeat_interval = Duration::from_secs(10);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        assert!(wait_until(Duration::from_secs(2), || {
+            unmanaged_count.load(Ordering::SeqCst) >= 1
+        }));
+        thread::sleep(Duration::from_millis(1400));
+        assert_eq!(
+            unmanaged_count.load(Ordering::SeqCst),
+            1,
+            "unmanaged heartbeat must keep configured 10s interval"
+        );
+        engine.shutdown_remote();
+    }
+
+    #[test]
+    fn concurrent_handler_registration_and_first_suspend_directive_never_loses_directive() {
+        let client = PdpClient::new(PdpClientConfig {
+            base_url: "http://127.0.0.1:9".to_string(),
+            timeout: Duration::from_millis(50),
+            strict_record: false,
+            auth_token: None,
+        })
+        .expect("pdp client");
+
+        for fence in 1..=200u64 {
+            let state = Arc::new(ExecutionControlState::default());
+            let handler = RecordingExecHandler::new(false);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+
+            let s1 = Arc::clone(&state);
+            let c1 = client.clone();
+            let b1 = Arc::clone(&barrier);
+            let directive_thread = thread::spawn(move || {
+                b1.wait();
+                s1.apply_directive(
+                    &c1,
+                    HeartbeatControlDirective {
+                        desired_execution_state: AgentExecutionState::Suspended,
+                        fence_seq: fence,
+                        workspace_mode: dbox_proto::WorkspacePlaneMode::EnteringPrivate,
+                    },
+                )
+            });
+
+            let s2 = Arc::clone(&state);
+            let c2 = client.clone();
+            let h2 = Arc::clone(&handler);
+            let b2 = Arc::clone(&barrier);
+            let register_thread = thread::spawn(move || {
+                b2.wait();
+                let pending = {
+                    let mut slot = s2.slot.lock().unwrap_or_else(|e| e.into_inner());
+                    slot.handler = Some(h2 as Arc<dyn ExecutionControlHandler>);
+                    slot.pending_directive.take()
+                };
+                if let Some(directive) = pending {
+                    s2.apply_directive(&c2, directive);
+                }
+            });
+
+            directive_thread.join().expect("directive thread");
+            register_thread.join().expect("register thread");
+
+            assert!(
+                handler
+                    .calls()
+                    .contains(&(AgentExecutionState::Suspended, fence)),
+                "lost first Suspend directive at fence {fence}"
+            );
+            assert!(
+                state.slot.lock().unwrap().pending_directive.is_none(),
+                "pending_directive must not remain stranded at fence {fence}"
+            );
+            assert!(state.is_residency_suspended());
         }
     }
 }

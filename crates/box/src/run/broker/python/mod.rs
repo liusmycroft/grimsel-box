@@ -49,6 +49,7 @@ const _: () = assert!(
 );
 
 /// Compile and run one script, servicing every suspension through policy.
+#[allow(dead_code)]
 pub(super) async fn run_python(
     source: String,
     reach: &Reach,
@@ -57,10 +58,23 @@ pub(super) async fn run_python(
     egress: Option<&EgressRouting>,
     recorder: &Arc<DecisionRecorder>,
 ) -> PythonOutcome {
+    run_python_with_gate(source, reach, policy, governed, egress, recorder, None).await
+}
+
+/// Compile and run one script under an optional shared [`SuspendGate`].
+pub(super) async fn run_python_with_gate(
+    source: String,
+    reach: &Reach,
+    policy: &PolicyEngine,
+    governed: &GovernedBox,
+    egress: Option<&EgressRouting>,
+    recorder: &Arc<DecisionRecorder>,
+    suspend_gate: Option<Arc<crate::run::contain::supervise::SuspendGate>>,
+) -> PythonOutcome {
     // The origin is a diagnostic label in a traceback, never a path this opens.
     match tokio::time::timeout(
         REQUEST_TIMEOUT,
-        drive_monty(
+        drive_monty_with_gate(
             source,
             PYTHON_ORIGIN.to_string(),
             reach,
@@ -68,6 +82,7 @@ pub(super) async fn run_python(
             governed,
             egress,
             recorder,
+            suspend_gate,
         ),
     )
     .await
@@ -97,6 +112,7 @@ pub(super) struct PythonOutcome {
 pub(super) const PYTHON_ORIGIN: &str = "<box>";
 
 /// Drive Monty through policy; synchronous VM execution can delay the enclosing Shell deadline.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn drive_monty(
     source: String,
     origin: String,
@@ -106,6 +122,32 @@ pub(super) async fn drive_monty(
     egress: Option<&EgressRouting>,
     recorder: &Arc<DecisionRecorder>,
 ) -> PythonOutcome {
+    drive_monty_with_gate(
+        source, origin, reach, policy, governed, egress, recorder, None,
+    )
+    .await
+}
+
+/// Drive Monty through policy with an optional shared [`SuspendGate`] checked at every suspension.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn drive_monty_with_gate(
+    source: String,
+    origin: String,
+    reach: &Reach,
+    policy: &PolicyEngine,
+    governed: &GovernedBox,
+    egress: Option<&EgressRouting>,
+    recorder: &Arc<DecisionRecorder>,
+    suspend_gate: Option<Arc<crate::run::contain::supervise::SuspendGate>>,
+) -> PythonOutcome {
+    if suspend_gate.as_ref().is_some_and(|gate| gate.is_suspended()) {
+        return PythonOutcome {
+            status: BROKER_FAILURE_STATUS,
+            stdout: String::new(),
+            stderr: "Python script aborted: workload execution is suspended by residency gate\n"
+                .to_string(),
+        };
+    }
     // **The same reporting as the Shell, or one `context.input.path` means two things.** Without
     // this, a Python `fs:*` request carried the host path while the Shell reported `~/<relative>` —
     let policy_interceptor =
@@ -117,6 +159,7 @@ pub(super) async fn drive_monty(
     let interceptor = MontyPep {
         policy: policy_interceptor,
         recorder: Arc::clone(recorder),
+        suspend_gate: suspend_gate.clone(),
     };
     // `CollectString` with a byte cap rather than a buffer this module grows: the workload
     // chooses how much a script prints, so the writer enforces the cap. Exceeding it raises
@@ -153,6 +196,15 @@ pub(super) async fn drive_monty(
     let mut slept = Duration::ZERO;
 
     loop {
+        if suspend_gate.as_ref().is_some_and(|gate| gate.is_suspended()) {
+            return PythonOutcome {
+                status: BROKER_FAILURE_STATUS,
+                stdout: captured,
+                stderr:
+                    "Python script aborted: workload execution is suspended by residency gate\n"
+                        .to_string(),
+            };
+        }
         if !matches!(progress, RunProgress::Complete(_)) {
             suspensions += 1;
         }
@@ -200,7 +252,22 @@ pub(super) async fn drive_monty(
                         return raised(&abort_error(call.abort(exceeded, writer)), captured);
                     }
                 };
-                tokio::time::sleep(delay).await;
+                let cancelled = if let Some(gate) = suspend_gate.as_deref() {
+                    tokio::select! {
+                        () = tokio::time::sleep(delay) => false,
+                        () = gate.cancelled() => true,
+                    }
+                } else {
+                    tokio::time::sleep(delay).await;
+                    false
+                };
+                if cancelled || suspend_gate.as_ref().is_some_and(|gate| gate.is_suspended()) {
+                    return PythonOutcome {
+                        status: BROKER_FAILURE_STATUS,
+                        stdout: captured,
+                        stderr: "Python script aborted: workload execution is suspended by residency gate\n".to_string(),
+                    };
+                }
                 let writer =
                     PrintWriter::CollectString(&mut captured, Some(MAX_SCRIPT_CAPTURE_BYTES));
                 let stepped = if call.allow_eager_await {
@@ -237,10 +304,23 @@ pub(super) async fn drive_monty(
                 if egress.is_some() && call.function_name == FETCH_NAME =>
             {
                 let routing = egress.expect("the match guard proved egress is present");
-                let result = recorder
-                    .request_context()
-                    .scope(fetch_through_gateway(routing, &call.args))
-                    .await;
+                let request_context = recorder.request_context();
+                let fetch_future =
+                    request_context.scope(fetch_through_gateway(routing, &call.args));
+                let result = if let Some(gate) = suspend_gate.as_deref() {
+                    tokio::select! {
+                        result = fetch_future => result,
+                        () = gate.cancelled() => {
+                            return PythonOutcome {
+                                status: BROKER_FAILURE_STATUS,
+                                stdout: captured,
+                                stderr: "Python script aborted: workload execution is suspended by residency gate\n".to_string(),
+                            };
+                        }
+                    }
+                } else {
+                    fetch_future.await
+                };
                 let writer =
                     PrintWriter::CollectString(&mut captured, Some(MAX_SCRIPT_CAPTURE_BYTES));
                 match call.resume(result, writer) {
@@ -607,5 +687,51 @@ mod tests {
             .expect_err("the total is spent");
         assert_eq!(refused.exc_type(), ExcType::TimeoutError);
         assert_eq!(slept, SLEEP_TOTAL_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn suspend_gate_aborts_sleeping_monty_and_blocks_admit_and_perform() {
+        let (_root, reach) = fixture();
+        let policy = permissive();
+        let gate = crate::run::contain::supervise::SuspendGate::new();
+        let gate_bg = Arc::clone(&gate);
+        let sleeper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            gate_bg.set_suspended(true);
+        });
+        let started = std::time::Instant::now();
+        let outcome = drive_monty_with_gate(
+            "import time\ntime.sleep(30)\nprint('should-not-finish')".to_string(),
+            PYTHON_ORIGIN.to_string(),
+            &reach,
+            &policy,
+            &GovernedBox::assigned("codex"),
+            None,
+            &DecisionRecorder::discarding(),
+            Some(Arc::clone(&gate)),
+        )
+        .await;
+        sleeper.await.expect("suspend task");
+        assert_eq!(outcome.status, BROKER_FAILURE_STATUS);
+        assert!(outcome.stderr.contains("suspended"));
+        assert!(!outcome.stdout.contains("should-not-finish"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let interceptor = MontyPep {
+            policy: ScriptPolicyInterceptor::new(
+                &policy,
+                Principal::agent(),
+                GovernedBox::assigned("codex"),
+            ),
+            recorder: DecisionRecorder::discarding(),
+            suspend_gate: Some(gate),
+        };
+        let err = admit_and_perform(
+            &interceptor,
+            OsFunctionCall::ReadText(monty_types::MontyPath::new("notes.txt".to_string())),
+            &reach,
+        )
+        .expect_err("suspended gate must block admit_and_perform");
+        assert_eq!(err.exc_type(), ExcType::PermissionError);
     }
 }

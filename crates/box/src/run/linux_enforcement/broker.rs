@@ -30,6 +30,28 @@ pub(super) enum EntryExecution<'a> {
 }
 
 /// Treat an outcome the history keeps for replay as recorded; any other failure stays fatal.
+fn lookup_ro_runtime_cache(
+    engine: &PolicyEngine,
+    cache: Option<&RoRuntimeCache>,
+    cache_identity: Option<(u64, u64)>,
+    operation: FsOperation,
+    reported: &str,
+) -> std::result::Result<Option<policy::Decision>, ()> {
+    if engine.is_residency_suspended() {
+        return Err(());
+    }
+    Ok(match (cache, cache_identity) {
+        (Some(cache), Some(identity)) => cache.lookup(
+            engine.remote_policy_generation(),
+            identity,
+            operation,
+            reported,
+        ),
+        _ => None,
+    })
+}
+
+/// Treat an outcome the history keeps for replay as recorded; any other failure stays fatal.
 fn kept(result: std::result::Result<(), policy::PolicyError>) -> Result<()> {
     match result {
         Ok(()) | Err(policy::PolicyError::OutcomeKept(_)) => Ok(()),
@@ -634,14 +656,14 @@ pub(super) fn file_request_cached(
     };
     let reported = approved.reported().to_string();
     let mut reusable: Option<(policy::RuntimeCacheGrant, policy::Decision)> = None;
-    let cached = match (cache, cache_identity) {
-        (Some(cache), Some(identity)) => cache.lookup(
-            engine.remote_policy_generation(),
-            identity,
-            operations[0],
-            &reported,
-        ),
-        _ => None,
+    let Ok(cached) =
+        lookup_ro_runtime_cache(engine, cache, cache_identity, operations[0], &reported)
+    else {
+        audit.refused("residency gate suspended; runtime cache locked");
+        notify::reply(listener, request.id, libc::EACCES)?;
+        return Ok(
+            json!({"decisions": decisions, "outcome": "denied", "residency_suspended": true}),
+        );
     };
     let hit = cached.is_some();
     if let Some(decision) = cached {
@@ -756,6 +778,7 @@ pub(super) fn file_request_cached(
             // sees the entry on any worker instead of racing ahead of the outcome record.
             if let (Some(cache), Some(identity), Some((grant, decision))) =
                 (cache, cache_identity, reusable)
+                && !engine.is_residency_suspended()
             {
                 cache.insert(
                     engine.remote_policy_generation(),
@@ -1786,6 +1809,87 @@ mod cache_tests {
             decision,
         );
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn residency_suspended_locks_out_ro_runtime_cache_lookup() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock pdp");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let resp = serde_json::to_string(&dbox_proto::HeartbeatResponse {
+                            ok: true,
+                            server_ts_ns: 1,
+                            current_generation: 1,
+                            control: Some(dbox_proto::HeartbeatControlDirective {
+                                desired_execution_state: policy::AgentExecutionState::Suspended,
+                                fence_seq: 1,
+                                workspace_mode: dbox_proto::WorkspacePlaneMode::EnteringPrivate,
+                            }),
+                        })
+                        .expect("serialize");
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut cfg = policy::RemoteGrimselConfig::new(format!("http://{addr}"), "a", "ws");
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let engine = PolicyEngine::open_remote(cfg).expect("open remote");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !engine.is_residency_suspended() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(engine.is_residency_suspended());
+
+        let cache = RoRuntimeCache::default();
+        cache.insert(
+            Some(1),
+            &grant(1, "h"),
+            (10, 20),
+            FsOperation::ReadContent,
+            "/usr/lib/libc.so",
+            allowed(),
+        );
+        assert!(
+            lookup_ro_runtime_cache(
+                &engine,
+                Some(&cache),
+                Some((10, 20)),
+                FsOperation::ReadContent,
+                "/usr/lib/libc.so",
+            )
+            .is_err(),
+            "suspended engine must refuse cached ro_runtime reuse"
+        );
+
+        engine.shutdown_remote();
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
     }
 
     #[test]

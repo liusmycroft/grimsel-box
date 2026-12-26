@@ -1,9 +1,12 @@
 //! The contained child's OS lifetime: its process group and the terminal.
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[cfg(unix)]
 use std::io::IsTerminal;
 use std::process::{ExitCode, ExitStatus, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -16,6 +19,845 @@ use crate::run::contain::trampoline::{self, Trampoline};
 
 /// How long a signalled group may take to leave before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(1);
+
+/// Maximum wait for in-flight `Trampoline` setup handshakes before freezing workloads.
+#[cfg(unix)]
+const SETUP_WAIT_TIMEOUT: Duration = Duration::from_millis(2_000);
+
+/// Maximum wall-clock wait for the `/proc` fixed-point `'T'`-state verification loop.
+#[cfg(target_os = "linux")]
+const FREEZE_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Stepped backoff intervals (in milliseconds) for `/proc` fixed-point polling.
+#[cfg(target_os = "linux")]
+const FREEZE_BACKOFF_MS: [u64; 4] = [2, 5, 10, 20];
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Dual-layer execution suspension gate, workload registry, and `/proc` controller.
+
+type CancelCallback = Box<dyn Fn() + Send + Sync>;
+
+/// Shared suspension gate coordinating `BrokerHost`, `box_shell`, `Monty`, and
+/// [`ExecutionController`].
+pub(crate) struct SuspendGate {
+    suspended: AtomicBool,
+    active_ops: Mutex<usize>,
+    drained: Condvar,
+    cancel_notify: tokio::sync::Notify,
+    next_cancel_id: AtomicU64,
+    cancels: Mutex<Vec<(u64, CancelCallback)>>,
+}
+
+/// RAII guard tracking one in-process broker, shell, or Monty host operation.
+pub(crate) struct SuspendOpGuard {
+    gate: Arc<SuspendGate>,
+}
+
+impl Drop for SuspendOpGuard {
+    fn drop(&mut self) {
+        let mut count = self
+            .gate
+            .active_ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.gate.drained.notify_all();
+        }
+    }
+}
+
+/// RAII guard unregistering a `ProgramControl` cancellation callback when a Call finishes.
+pub(crate) struct CancelGuard {
+    gate: Arc<SuspendGate>,
+    id: u64,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        let mut cancels = self.gate.cancels.lock().unwrap_or_else(|e| e.into_inner());
+        cancels.retain(|(id, _)| *id != self.id);
+    }
+}
+
+impl SuspendGate {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            suspended: AtomicBool::new(false),
+            active_ops: Mutex::new(0),
+            drained: Condvar::new(),
+            cancel_notify: tokio::sync::Notify::new(),
+            next_cancel_id: AtomicU64::new(1),
+            cancels: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_suspended(&self, suspended: bool) {
+        {
+            let _ops = self.active_ops.lock().unwrap_or_else(|e| e.into_inner());
+            self.suspended.store(suspended, Ordering::SeqCst);
+        }
+        if suspended {
+            self.cancel_notify.notify_waiters();
+            let callbacks: Vec<_> = {
+                let mut cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *cancels)
+            };
+            for (_, cb) in callbacks {
+                cb();
+            }
+        }
+    }
+
+    pub(crate) fn try_enter_op(self: &Arc<Self>) -> Option<SuspendOpGuard> {
+        let mut count = self.active_ops.lock().unwrap_or_else(|e| e.into_inner());
+        if self.suspended.load(Ordering::SeqCst) {
+            return None;
+        }
+        *count = count.saturating_add(1);
+        Some(SuspendOpGuard {
+            gate: Arc::clone(self),
+        })
+    }
+
+    pub(crate) fn register_cancel(
+        self: &Arc<Self>,
+        callback: impl Fn() + Send + Sync + 'static,
+    ) -> CancelGuard {
+        let id = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
+        let immediate = {
+            let mut cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
+            if self.suspended.load(Ordering::Acquire) {
+                Some(callback)
+            } else {
+                cancels.push((id, Box::new(callback)));
+                None
+            }
+        };
+        if let Some(callback) = immediate {
+            callback();
+        }
+        CancelGuard {
+            gate: Arc::clone(self),
+            id,
+        }
+    }
+
+    pub(crate) fn cancelled(&self) -> tokio::sync::futures::Notified<'_> {
+        self.cancel_notify.notified()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_ops(&self) -> usize {
+        *self.active_ops.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn wait_drained(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut count = self.active_ops.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, wait_res) = self
+                .drained
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            count = guard;
+            if wait_res.timed_out() && *count > 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RegisteredWorkload {
+    #[cfg(unix)]
+    root_pid: libc::pid_t,
+    #[cfg(unix)]
+    exclude_tramp_and_reaper: bool,
+    #[cfg(unix)]
+    frozen_pids: Vec<libc::pid_t>,
+}
+
+struct WorkloadRegistryState {
+    desired_state: policy::AgentExecutionState,
+    active_setups: usize,
+    next_id: u64,
+    groups: BTreeMap<u64, RegisteredWorkload>,
+}
+
+/// Mutex-protected registry covering all four workload spawn paths (`Contained`, `LeafBox::run`,
+/// `LeafBox::spawn_streaming`, and non-contained `RunningMcpServer`).
+pub(crate) struct WorkloadGroupRegistry {
+    state: Mutex<WorkloadRegistryState>,
+    setup_done: Condvar,
+}
+
+/// RAII guard protecting an in-flight `Trampoline` / `NetnsRelay` setup handshake.
+pub(crate) struct SetupGuard {
+    registry: Arc<WorkloadGroupRegistry>,
+}
+
+impl Drop for SetupGuard {
+    fn drop(&mut self) {
+        let mut state = self.registry.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_setups = state.active_setups.saturating_sub(1);
+        if state.active_setups == 0 {
+            self.registry.setup_done.notify_all();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wrap_launch_with_setup_guard(
+    setup_guard: SetupGuard,
+    launched: impl FnOnce() + Send + 'static,
+) -> impl FnOnce() + Send + 'static {
+    move || {
+        launched();
+        drop(setup_guard);
+    }
+}
+
+/// RAII guard unregistering a workload process group on teardown so reused PIDs are never signaled.
+pub(crate) struct WorkloadGroupGuard {
+    registry: Arc<WorkloadGroupRegistry>,
+    id: u64,
+}
+
+impl WorkloadGroupGuard {
+    pub(crate) fn registry(&self) -> &Arc<WorkloadGroupRegistry> {
+        &self.registry
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Drop for WorkloadGroupGuard {
+    fn drop(&mut self) {
+        let mut state = self.registry.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.groups.remove(&self.id);
+    }
+}
+
+/// Process-wide workload registry shared by the single `HostedBox` in this `strands-box` process.
+pub(crate) fn global_workload_registry() -> Arc<WorkloadGroupRegistry> {
+    static GLOBAL: OnceLock<Arc<WorkloadGroupRegistry>> = OnceLock::new();
+    Arc::clone(GLOBAL.get_or_init(WorkloadGroupRegistry::new))
+}
+
+impl WorkloadGroupRegistry {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(WorkloadRegistryState {
+                desired_state: policy::AgentExecutionState::Running,
+                active_setups: 0,
+                next_id: 1,
+                groups: BTreeMap::new(),
+            }),
+            setup_done: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .desired_state
+            == policy::AgentExecutionState::Suspended
+    }
+
+    pub(crate) fn begin_setup(self: &Arc<Self>) -> Result<SetupGuard, BoxError> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.desired_state == policy::AgentExecutionState::Suspended {
+            return Err(SuperviseError::Control {
+                reason: "cannot spawn workload while execution is suspended".to_string(),
+            }
+            .into());
+        }
+        state.active_setups = state.active_setups.saturating_add(1);
+        Ok(SetupGuard {
+            registry: Arc::clone(self),
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        root_pid: libc::pid_t,
+        _pgid: Option<libc::pid_t>,
+        exclude_tramp_and_reaper: bool,
+    ) -> WorkloadGroupGuard {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = state.next_id;
+        state.next_id = state.next_id.saturating_add(1);
+        state.groups.insert(
+            id,
+            RegisteredWorkload {
+                root_pid,
+                exclude_tramp_and_reaper,
+                frozen_pids: Vec::new(),
+            },
+        );
+        WorkloadGroupGuard {
+            registry: Arc::clone(self),
+            id,
+        }
+    }
+
+    /// Atomically checks `!suspended`, spawns a non-contained child, and registers its PID/PGID.
+    #[cfg(unix)]
+    pub(crate) fn spawn_and_register<T>(
+        self: &Arc<Self>,
+        exclude_tramp_and_reaper: bool,
+        spawn: impl FnOnce() -> std::io::Result<T>,
+        pid_of: impl FnOnce(&T) -> std::io::Result<libc::pid_t>,
+    ) -> std::io::Result<(T, WorkloadGroupGuard)> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.desired_state == policy::AgentExecutionState::Suspended {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot spawn workload while execution is suspended",
+            ));
+        }
+        let child = spawn()?;
+        let pid = pid_of(&child)?;
+        let id = state.next_id;
+        state.next_id = state.next_id.saturating_add(1);
+        state.groups.insert(
+            id,
+            RegisteredWorkload {
+                root_pid: pid,
+                exclude_tramp_and_reaper,
+                frozen_pids: Vec::new(),
+            },
+        );
+        Ok((
+            child,
+            WorkloadGroupGuard {
+                registry: Arc::clone(self),
+                id,
+            },
+        ))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn frozen_pids_for(&self, id: u64) -> Vec<libc::pid_t> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .groups
+            .get(&id)
+            .map(|entry| entry.frozen_pids.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    fn wait_setups_and_mark_suspended(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<(u64, RegisteredWorkload)>, String> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.desired_state = policy::AgentExecutionState::Suspended;
+        while state.active_setups > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("timed out waiting for active trampoline setup handshakes".to_string());
+            };
+            if remaining.is_zero() {
+                return Err("timed out waiting for active trampoline setup handshakes".to_string());
+            }
+            let (guard, wait_res) = self
+                .setup_done
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if wait_res.timed_out() && state.active_setups > 0 {
+                return Err("timed out waiting for active trampoline setup handshakes".to_string());
+            }
+        }
+        Ok(state
+            .groups
+            .iter()
+            .map(|(id, entry)| (*id, entry.clone()))
+            .collect())
+    }
+
+    #[cfg(unix)]
+    fn snapshot_groups(&self) -> Vec<(u64, RegisteredWorkload)> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .groups
+            .iter()
+            .map(|(id, entry)| (*id, entry.clone()))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn store_frozen_pids(&self, updates: &[(u64, Vec<libc::pid_t>)]) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, pids) in updates {
+            if let Some(entry) = state.groups.get_mut(id) {
+                entry.frozen_pids = pids.clone();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn mark_running_and_take_frozen(&self) -> Vec<RegisteredWorkload> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.desired_state = policy::AgentExecutionState::Running;
+        let mut snapshots = Vec::with_capacity(state.groups.len());
+        for entry in state.groups.values_mut() {
+            snapshots.push(entry.clone());
+            entry.frozen_pids.clear();
+        }
+        snapshots
+    }
+}
+
+/// Immediately sends `SIGKILL` to `frozen_pids`, live `/proc` descendants of `root`, `-pgid`,
+/// and `root` itself (never signaling the current box process).
+#[cfg(unix)]
+pub(crate) fn kill_process_tree_now(
+    root: libc::pid_t,
+    pgid: Option<libc::pid_t>,
+    frozen_pids: &[libc::pid_t],
+) {
+    // SAFETY: `getpid` returns the current process identifier.
+    let self_pid = unsafe { libc::getpid() };
+    let mut targets = BTreeSet::new();
+    for &pid in frozen_pids {
+        if pid > 0 && pid != self_pid {
+            targets.insert(pid);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for pid in collect_descendants_from_root(root, false, false) {
+            if pid > 0 && pid != self_pid {
+                targets.insert(pid);
+            }
+        }
+    }
+    if root > 0 && root != self_pid {
+        targets.insert(root);
+    }
+    for pid in targets {
+        // SAFETY: `kill` does not dereference pointers; ESRCH/EPERM are harmless on teardown.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+    if let Some(pgid) = pgid
+        && pgid > 0
+        && pgid != self_pid
+    {
+        // SAFETY: negative pid targets the isolated process group.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_stat_state_and_ppid(raw: &str) -> Option<(char, libc::pid_t)> {
+    let close = raw.rfind(')')?;
+    let mut fields = raw[close + 1..].split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<libc::pid_t>().ok()?;
+    Some((state, ppid))
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_children_fast(pid: libc::pid_t) -> std::io::Result<Vec<libc::pid_t>> {
+    let task_dir = std::fs::read_dir(format!("/proc/{pid}/task"))?;
+    let mut children = Vec::new();
+    let mut saw_children_file = false;
+    let mut saw_missing = false;
+    for entry in task_dir.flatten() {
+        let path = entry.path().join("children");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                saw_children_file = true;
+                for tok in text.split_whitespace() {
+                    if let Ok(child) = tok.parse::<libc::pid_t>() {
+                        children.push(child);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                saw_missing = true;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if !saw_children_file && saw_missing && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+    }
+    Ok(children)
+}
+
+#[cfg(target_os = "linux")]
+fn scan_proc_ppid_map() -> BTreeMap<libc::pid_t, Vec<libc::pid_t>> {
+    let mut map: BTreeMap<libc::pid_t, Vec<libc::pid_t>> = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name.parse::<libc::pid_t>() else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some((_, ppid)) = parse_proc_stat_state_and_ppid(&raw) {
+            map.entry(ppid).or_default().push(pid);
+        }
+    }
+    map
+}
+
+#[cfg(target_os = "linux")]
+fn collect_descendants_from_root(
+    root: libc::pid_t,
+    exclude_tramp_and_reaper: bool,
+    force_stat_fallback: bool,
+) -> BTreeSet<libc::pid_t> {
+    // SAFETY: `getpid` returns this process's identifier.
+    let self_pid = unsafe { libc::getpid() };
+    let mut ppid_map = force_stat_fallback.then(scan_proc_ppid_map);
+    let mut children_of = |pid: libc::pid_t| -> Vec<libc::pid_t> {
+        if let Some(map) = ppid_map.as_ref() {
+            return map.get(&pid).cloned().unwrap_or_default();
+        }
+        match read_proc_children_fast(pid) {
+            Ok(children) => children,
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {
+                if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    let map = scan_proc_ppid_map();
+                    let found = map.get(&pid).cloned().unwrap_or_default();
+                    ppid_map = Some(map);
+                    found
+                } else {
+                    Vec::new()
+                }
+            }
+            Err(_) => Vec::new(),
+        }
+    };
+
+    let mut excluded = BTreeSet::new();
+    excluded.insert(self_pid);
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+
+    if exclude_tramp_and_reaper {
+        excluded.insert(root);
+        for reaper_pid in children_of(root) {
+            excluded.insert(reaper_pid);
+            for child in children_of(reaper_pid) {
+                if visited.insert(child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+    } else if root > 0 && root != self_pid && visited.insert(root) {
+        queue.push_back(root);
+    }
+
+    let mut out = BTreeSet::new();
+    while let Some(pid) = queue.pop_front() {
+        if pid <= 0 || excluded.contains(&pid) {
+            continue;
+        }
+        out.insert(pid);
+        for child in children_of(pid) {
+            if visited.insert(child) {
+                queue.push_back(child);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn pid_threads_in_states(pid: libc::pid_t, allowed: &[char]) -> bool {
+    let task_path = format!("/proc/{pid}/task");
+    let Ok(entries) = std::fs::read_dir(&task_path) else {
+        // Process exited between enumeration and inspection.
+        return true;
+    };
+    for entry in entries.flatten() {
+        let Ok(raw) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((state, _)) = parse_proc_stat_state_and_ppid(&raw) else {
+            return false;
+        };
+        if !allowed.contains(&state) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn send_signal_to_pids(pids: &BTreeSet<libc::pid_t>, signal: libc::c_int) {
+    // SAFETY: `getpid` returns this process's identifier.
+    let self_pid = unsafe { libc::getpid() };
+    for &pid in pids {
+        if pid > 0 && pid != self_pid {
+            // SAFETY: `kill` does not dereference pointers.
+            unsafe {
+                libc::kill(pid, signal);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn freeze_groups_fixed_point(
+    registry: &WorkloadGroupRegistry,
+    deadline: Instant,
+) -> Result<(), String> {
+    const STOPPED_STATES: &[char] = &['T', 't', 'Z', 'X'];
+    let mut step = 0usize;
+    loop {
+        let groups = registry.snapshot_groups();
+        let mut union_before = BTreeSet::new();
+        for (_, entry) in &groups {
+            union_before.extend(collect_descendants_from_root(
+                entry.root_pid,
+                entry.exclude_tramp_and_reaper,
+                false,
+            ));
+        }
+        send_signal_to_pids(&union_before, libc::SIGSTOP);
+
+        let mut union_after = BTreeSet::new();
+        let mut per_group_frozen = Vec::with_capacity(groups.len());
+        for (id, entry) in &groups {
+            let pids = collect_descendants_from_root(
+                entry.root_pid,
+                entry.exclude_tramp_and_reaper,
+                false,
+            );
+            per_group_frozen.push((*id, pids.iter().copied().collect::<Vec<_>>()));
+            union_after.extend(pids);
+        }
+
+        let no_new_escapees = union_after.is_subset(&union_before);
+        let all_stopped = union_after
+            .iter()
+            .all(|&pid| pid_threads_in_states(pid, STOPPED_STATES));
+        if no_new_escapees && all_stopped {
+            registry.store_frozen_pids(&per_group_frozen);
+            return Ok(());
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("timed out verifying all workload threads reached TASK_STOPPED".to_string());
+        }
+        let backoff = Duration::from_millis(FREEZE_BACKOFF_MS[step.min(FREEZE_BACKOFF_MS.len() - 1)]);
+        step = step.saturating_add(1);
+        std::thread::sleep(backoff.min(deadline.saturating_duration_since(now)));
+    }
+}
+
+/// Host execution controller bridging `policy::ExecutionControlHandler` to `SuspendGate`,
+/// `MitmHandle`, `WorkloadGroupRegistry`, and Linux `/proc` fixed-point `SIGSTOP`/`SIGCONT`.
+pub(crate) struct ExecutionController {
+    policy: Arc<policy::PolicyEngine>,
+    mitm: Arc<egress_gateway::MitmHandle>,
+    suspend_gate: Arc<SuspendGate>,
+    registry: Arc<WorkloadGroupRegistry>,
+    state: Mutex<policy::AgentExecutionState>,
+    last_frozen_pids: Mutex<BTreeSet<libc::pid_t>>,
+    drain_timeout: Duration,
+}
+
+impl ExecutionController {
+    pub(crate) fn new(
+        policy: Arc<policy::PolicyEngine>,
+        mitm: Arc<egress_gateway::MitmHandle>,
+        suspend_gate: Arc<SuspendGate>,
+        registry: Arc<WorkloadGroupRegistry>,
+        drain_timeout: Duration,
+    ) -> Self {
+        Self {
+            policy,
+            mitm,
+            suspend_gate,
+            registry,
+            state: Mutex::new(policy::AgentExecutionState::Running),
+            last_frozen_pids: Mutex::new(BTreeSet::new()),
+            drain_timeout,
+        }
+    }
+}
+
+impl policy::ExecutionControlHandler for ExecutionController {
+    fn apply_execution_state(
+        &self,
+        desired: policy::AgentExecutionState,
+        _fence_seq: u64,
+    ) -> Result<policy::AgentExecutionState, String> {
+        match desired {
+            policy::AgentExecutionState::Suspended => {
+                // Step 1: engage the suspend gate to block new broker/shell/Monty admissions and
+                // cancel in-flight shell calls.
+                self.suspend_gate.set_suspended(true);
+
+                #[cfg(not(target_os = "linux"))]
+                {
+                    *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        policy::AgentExecutionState::Error;
+                    return Err(
+                        "SIGSTOP /proc thread-state verification is only supported on Linux"
+                            .to_string(),
+                    );
+                }
+
+                #[cfg(target_os = "linux")]
+                {
+                    // Step 2: lock workload derivation, wait for active trampoline handshakes,
+                    // mark registry Suspended, and send initial SIGSTOP BEFORE cutting MitmHandle
+                    // sockets so live workloads cannot trigger a reconnect storm.
+                    let initial_groups =
+                        match self.registry.wait_setups_and_mark_suspended(SETUP_WAIT_TIMEOUT) {
+                            Ok(groups) => groups,
+                            Err(err) => {
+                                *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    policy::AgentExecutionState::Error;
+                                return Err(err);
+                            }
+                        };
+                    let mut initial_pids = BTreeSet::new();
+                    for (_, entry) in &initial_groups {
+                        initial_pids.extend(collect_descendants_from_root(
+                            entry.root_pid,
+                            entry.exclude_tramp_and_reaper,
+                            false,
+                        ));
+                    }
+                    send_signal_to_pids(&initial_pids, libc::SIGSTOP);
+
+                    // Step 3: cut active MitmHandle sockets and drain MitmHandle, BrokerHost
+                    // active ops, and RemoteAuthority InFlightTable within `drain_timeout`.
+                    self.mitm.set_suspended(true);
+                    let drain_deadline = Instant::now() + self.drain_timeout;
+                    let remaining = || drain_deadline.saturating_duration_since(Instant::now());
+                    if !self.mitm.wait_active_connections_drained(remaining()) {
+                        *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                            policy::AgentExecutionState::Error;
+                        return Err("timed out draining active MitmHandle connections".to_string());
+                    }
+                    if !self.suspend_gate.wait_drained(remaining()) {
+                        *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                            policy::AgentExecutionState::Error;
+                        return Err("timed out draining active broker/Monty operations".to_string());
+                    }
+                    if !self.policy.wait_remote_in_flight_drained(remaining()) {
+                        *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                            policy::AgentExecutionState::Error;
+                        return Err(
+                            "timed out draining remote in-flight filesystem requests".to_string()
+                        );
+                    }
+
+                    // Step 4: final `/proc` fixed-point `'T'`-state verification.
+                    let freeze_deadline = Instant::now() + FREEZE_TIMEOUT;
+                    if let Err(err) = freeze_groups_fixed_point(&self.registry, freeze_deadline) {
+                        *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                            policy::AgentExecutionState::Error;
+                        return Err(err);
+                    }
+                    let mut frozen_union = BTreeSet::new();
+                    for (_, entry) in self.registry.snapshot_groups() {
+                        frozen_union.extend(entry.frozen_pids);
+                    }
+                    *self
+                        .last_frozen_pids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = frozen_union;
+                    *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        policy::AgentExecutionState::Suspended;
+                    Ok(policy::AgentExecutionState::Suspended)
+                }
+            }
+            policy::AgentExecutionState::Running => {
+                #[cfg(target_os = "linux")]
+                {
+                    let snapshots = self.registry.mark_running_and_take_frozen();
+                    let mut resume_pids = std::mem::take(
+                        &mut *self
+                            .last_frozen_pids
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()),
+                    );
+                    for entry in &snapshots {
+                        resume_pids.extend(entry.frozen_pids.iter().copied());
+                        resume_pids.extend(collect_descendants_from_root(
+                            entry.root_pid,
+                            entry.exclude_tramp_and_reaper,
+                            false,
+                        ));
+                    }
+                    send_signal_to_pids(&resume_pids, libc::SIGCONT);
+                    let resume_deadline = Instant::now() + Duration::from_millis(500);
+                    let mut step = 0usize;
+                    while Instant::now() < resume_deadline {
+                        let any_stopped = resume_pids.iter().any(|&pid| {
+                            !pid_threads_in_states(
+                                pid,
+                                &['R', 'S', 'D', 'W', 'K', 'P', 'I', 'Z', 'X'],
+                            )
+                        });
+                        if !any_stopped {
+                            break;
+                        }
+                        let backoff = Duration::from_millis(
+                            FREEZE_BACKOFF_MS[step.min(FREEZE_BACKOFF_MS.len() - 1)],
+                        );
+                        step = step.saturating_add(1);
+                        std::thread::sleep(backoff);
+                    }
+                }
+                self.mitm.set_suspended(false);
+                self.suspend_gate.set_suspended(false);
+                *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                    policy::AgentExecutionState::Running;
+                Ok(policy::AgentExecutionState::Running)
+            }
+            other => Err(format!("unsupported execution state directive: {other:?}")),
+        }
+    }
+
+    fn current_execution_state(&self) -> policy::AgentExecutionState {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// Prepare and start one contained workload after its required registration.
 async fn spawn_registered(
@@ -146,6 +988,8 @@ pub(crate) struct ProcessGroup {
     child: tokio::process::Child,
     leader: u32,
     terminated: bool,
+    workload_registry: Option<Arc<WorkloadGroupRegistry>>,
+    registration_id: Option<u64>,
 }
 
 impl ProcessGroup {
@@ -153,6 +997,17 @@ impl ProcessGroup {
     #[cfg(test)]
     pub(crate) async fn spawn(command: Command) -> Result<Self, BoxError> {
         Self::spawn_with_terminal(command, false).await
+    }
+
+    fn attach_workload(&mut self, registry: &Arc<WorkloadGroupRegistry>, id: u64) {
+        self.workload_registry = Some(Arc::clone(registry));
+        self.registration_id = Some(id);
+    }
+
+    fn is_suspended(&self) -> bool {
+        self.workload_registry
+            .as_deref()
+            .is_some_and(WorkloadGroupRegistry::is_suspended)
     }
 
     async fn spawn_with_terminal(
@@ -186,6 +1041,8 @@ impl ProcessGroup {
             child,
             leader,
             terminated: false,
+            workload_registry: None,
+            registration_id: None,
         })
     }
 
@@ -280,24 +1137,39 @@ impl ProcessGroup {
     async fn stop_with_output(&mut self) -> Result<std::process::Output, BoxError> {
         let stdout = self.child.stdout.take();
         let stderr = self.child.stderr.take();
-        #[cfg(unix)]
-        let _ = self.signal(libc::SIGTERM);
-        #[cfg(not(unix))]
-        let _ = self.child.start_kill();
-        let status = match tokio::time::timeout(STOP_GRACE, self.child.wait()).await {
-            Ok(status) => status,
-            Err(_) => {
-                let terminated = self.terminate();
-                let _ = self.child.start_kill();
-                let status = self.child.wait().await;
-                terminated?;
-                status
+        let status = if self.is_suspended() {
+            // Frozen tasks in `'T'` state cannot handle `SIGTERM`; skip the 1-second grace and
+            // destroy the whole recorded descendant tree immediately with `SIGKILL`.
+            let terminated = self.terminate();
+            let _ = self.child.start_kill();
+            let status = self.child.wait().await;
+            terminated?;
+            status
+        } else {
+            #[cfg(unix)]
+            let _ = self.signal(libc::SIGTERM);
+            #[cfg(not(unix))]
+            let _ = self.child.start_kill();
+            match tokio::time::timeout(STOP_GRACE, self.child.wait()).await {
+                Ok(status) => status,
+                Err(_) => {
+                    let terminated = self.terminate();
+                    let _ = self.child.start_kill();
+                    let status = self.child.wait().await;
+                    terminated?;
+                    status
+                }
             }
         }
         .map_err(|source| SuperviseError::Wait { source })?;
         self.release().await?;
+        let drain_bound = if self.is_suspended() {
+            Duration::from_millis(100)
+        } else {
+            STOP_GRACE
+        };
         // Every writer is gone, so the pipes close; the bound covers a writer that left the group.
-        let (stdout, stderr) = tokio::time::timeout(STOP_GRACE, async {
+        let (stdout, stderr) = tokio::time::timeout(drain_bound, async {
             tokio::join!(drain(stdout), drain(stderr))
         })
         .await
@@ -310,11 +1182,12 @@ impl ProcessGroup {
     }
 
     /// End every member that outlived the leader: `SIGTERM`, a bounded wait, then `SIGKILL`.
+    /// When frozen under `SIGSTOP`, skips `SIGTERM` and destroys immediately with `SIGKILL`.
     pub(crate) async fn release(&mut self) -> Result<(), BoxError> {
         if self.terminated {
             return Ok(());
         }
-        if self.has_members() {
+        if !self.is_suspended() && self.has_members() {
             #[cfg(unix)]
             self.signal(libc::SIGTERM)?;
             let deadline = tokio::time::Instant::now() + STOP_GRACE;
@@ -327,10 +1200,14 @@ impl ProcessGroup {
 
     /// Move the child out for another owner that signals the group itself.
     fn into_child(self) -> tokio::process::Child {
-        let this = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `this` is never dropped, so `child` is moved out exactly once, and the two other
-        // fields are `Copy` with nothing to run.
-        unsafe { std::ptr::read(&this.child) }
+        let mut this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never dropped, so `child` is moved out once and `workload_registry`
+        // is dropped cleanly in place.
+        unsafe {
+            let child = std::ptr::read(&this.child);
+            std::ptr::drop_in_place(&mut this.workload_registry);
+            child
+        }
     }
 
     pub(crate) fn terminate(&mut self) -> Result<(), BoxError> {
@@ -339,6 +1216,17 @@ impl ProcessGroup {
         }
         #[cfg(unix)]
         {
+            if self.is_suspended()
+                && let Ok(leader) = libc::pid_t::try_from(self.leader)
+            {
+                let frozen_pids = match (&self.workload_registry, self.registration_id) {
+                    (Some(registry), Some(id)) => registry.frozen_pids_for(id),
+                    _ => Vec::new(),
+                };
+                kill_process_tree_now(leader, Some(leader), &frozen_pids);
+                self.terminated = true;
+                return Ok(());
+            }
             match self.signal_os(libc::SIGKILL) {
                 Ok(()) => {
                     self.terminated = true;
@@ -447,6 +1335,8 @@ pub(crate) struct Contained {
     hosted: crate::run::hosted::HostedBox,
     #[cfg(unix)]
     diagnostics: Option<crate::run::diagnostics::Diagnostics>,
+    #[cfg(unix)]
+    _workload_guard: Option<WorkloadGroupGuard>,
 }
 
 impl Contained {
@@ -507,6 +1397,7 @@ impl Contained {
             _ingress: Vec::new(),
             hosted,
             diagnostics: None,
+            _workload_guard: None,
         })
     }
 
@@ -595,6 +1486,8 @@ impl Contained {
             }
             None => (stdio(), stdio(), stderr),
         };
+        let workload_registry = global_workload_registry();
+        let setup_guard = workload_registry.begin_setup()?;
         let (mut group, mut trampoline) = spawn_registered(
             &boundary,
             layout,
@@ -696,9 +1589,19 @@ impl Contained {
             }
         };
 
-        // The one reader of the setup status, started once per spawn.
         #[cfg(unix)]
-        if let Err(error) = trampoline.watch_launch(launched) {
+        let workload_guard = {
+            let leader = group.leader_pid()?;
+            let guard = workload_registry.register(leader, Some(leader), true);
+            group.attach_workload(&workload_registry, guard.id());
+            guard
+        };
+
+        // The one reader of the setup status, started once per spawn. Moving `setup_guard` into
+        // the launch callback keeps `active_setups` elevated until `trampoline` finishes its
+        // asynchronous `fork`/`exec` handshake (or exits on failure and drops the closure).
+        #[cfg(unix)]
+        if let Err(error) = trampoline.watch_launch(wrap_launch_with_setup_guard(setup_guard, launched)) {
             let _ = group.stop().await;
             if let Some(mut terminal) = terminal {
                 let _ = terminal.restore();
@@ -706,7 +1609,10 @@ impl Contained {
             return Err(error.into());
         }
         #[cfg(not(unix))]
-        drop(launched);
+        {
+            drop(launched);
+            drop(setup_guard);
+        }
 
         Ok(Self {
             group,
@@ -720,6 +1626,8 @@ impl Contained {
             hosted,
             #[cfg(unix)]
             diagnostics,
+            #[cfg(unix)]
+            _workload_guard: Some(workload_guard),
         })
     }
 
@@ -810,6 +1718,8 @@ struct LaunchedLeaf {
     trampoline: Trampoline,
     #[cfg(target_os = "linux")]
     relays: Vec<crate::run::netns_relay::NetnsRelay>,
+    #[cfg(unix)]
+    workload_guard: WorkloadGroupGuard,
 }
 
 impl LeafBox {
@@ -835,6 +1745,8 @@ impl LeafBox {
         let (relay_box_side, relay_child_side) =
             crate::run::netns_relay::NetnsRelay::control_pair()?;
 
+        let workload_registry = global_workload_registry();
+        let _setup_guard = workload_registry.begin_setup()?;
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let (mut group, mut trampoline) = spawn_registered(
             boundary,
@@ -881,11 +1793,22 @@ impl LeafBox {
             }
         };
 
+        #[cfg(unix)]
+        let workload_guard = {
+            let leader = group.leader_pid()?;
+            let guard = workload_registry.register(leader, Some(leader), true);
+            group.attach_workload(&workload_registry, guard.id());
+            guard
+        };
+        drop(_setup_guard);
+
         Ok(LaunchedLeaf {
             group,
             trampoline,
             #[cfg(target_os = "linux")]
             relays,
+            #[cfg(unix)]
+            workload_guard,
         })
     }
 
@@ -913,6 +1836,8 @@ impl LeafBox {
             mut trampoline,
             #[cfg(target_os = "linux")]
                 relays: _relays,
+            #[cfg(unix)]
+                workload_guard: _workload_guard,
         } = Self::launch_contained(
             &boundary,
             layout,
@@ -971,6 +1896,8 @@ impl LeafBox {
             trampoline,
             #[cfg(target_os = "linux")]
             relays,
+            #[cfg(unix)]
+            workload_guard,
         } = Self::launch_contained(
             &boundary,
             layout,
@@ -1030,6 +1957,8 @@ impl LeafBox {
             _boundary: boundary,
             #[cfg(target_os = "linux")]
             _relays: relays,
+            #[cfg(unix)]
+            workload_guard: Some(workload_guard),
         })
     }
 }
@@ -1048,6 +1977,9 @@ pub(crate) struct StreamingLeaf {
     /// The Linux relays to the parent gateway, held for exactly the server's lifetime.
     #[cfg(target_os = "linux")]
     _relays: Vec<crate::run::netns_relay::NetnsRelay>,
+
+    #[cfg(unix)]
+    workload_guard: Option<WorkloadGroupGuard>,
 }
 
 /// The live child, its streams, its leader pid, and what must outlive it — everything the broker
@@ -1067,6 +1999,15 @@ pub(crate) struct StreamingLeafRetention {
     _boundary: Boundary,
     #[cfg(target_os = "linux")]
     _relays: Vec<crate::run::netns_relay::NetnsRelay>,
+    #[cfg(unix)]
+    workload_guard: Option<WorkloadGroupGuard>,
+}
+
+impl StreamingLeafRetention {
+    #[cfg(unix)]
+    pub(crate) fn workload_guard(&self) -> Option<&WorkloadGroupGuard> {
+        self.workload_guard.as_ref()
+    }
 }
 
 impl StreamingLeaf {
@@ -1086,6 +2027,8 @@ impl StreamingLeaf {
                 _boundary: self._boundary,
                 #[cfg(target_os = "linux")]
                 _relays: self._relays,
+                #[cfg(unix)]
+                workload_guard: self.workload_guard.take(),
             },
         })
     }
@@ -1273,7 +2216,11 @@ impl Signals {
                         if received.is_none() {
                             return group.wait().await;
                         }
-                        group.signal(libc::SIGINT)?;
+                        // Suppress ordinary `SIGINT` while frozen so queued interrupts do not
+                        // burst onto the workload the moment `SIGCONT` resumes it.
+                        if !group.is_suspended() {
+                            group.signal(libc::SIGINT)?;
+                        }
                     }
                     received = self.terminate.recv() => {
                         return ended_by(received, libc::SIGTERM, self.restore_default, group).await;
@@ -1954,5 +2901,248 @@ mod tests {
         .await;
         assert!(result.is_err(), "the workload outlives the timeout");
         assert!(processes_exit(&pids).await, "all children stop: {pids:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_stat_handles_spaces_and_parentheses_in_comm() {
+        assert_eq!(
+            parse_proc_stat_state_and_ppid("1234 (weird (proc) name) T 42 1 1 0"),
+            Some(('T', 42))
+        );
+        assert_eq!(
+            parse_proc_stat_state_and_ppid("56 (sh) S 1 56 56 0"),
+            Some(('S', 1))
+        );
+        assert_eq!(parse_proc_stat_state_and_ppid("corrupt"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_guard_remains_active_until_launch_callback_completes_or_drops() {
+        let registry = WorkloadGroupRegistry::new();
+        let invoked = Arc::new(AtomicBool::new(false));
+        let invoked_bg = Arc::clone(&invoked);
+        let setup_guard = registry.begin_setup().expect("begin setup");
+        let wrapped = wrap_launch_with_setup_guard(setup_guard, move || {
+            invoked_bg.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(
+            registry
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_setups,
+            1
+        );
+        // Simulate successful launch completion.
+        wrapped();
+        assert!(invoked.load(Ordering::SeqCst));
+        assert_eq!(
+            registry
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_setups,
+            0
+        );
+
+        // Simulate failed setup where `watch_launch` exits without invoking the callback.
+        let setup_guard = registry.begin_setup().expect("begin second setup");
+        let wrapped_fail = wrap_launch_with_setup_guard(setup_guard, || {
+            panic!("callback must not run on failure path");
+        });
+        assert_eq!(
+            registry
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_setups,
+            1
+        );
+        drop(wrapped_fail);
+        assert_eq!(
+            registry
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_setups,
+            0
+        );
+    }
+
+    #[test]
+    fn suspend_gate_cancels_and_drains_ops_cleanly() {
+        let gate = SuspendGate::new();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_bg = Arc::clone(&fired);
+        let _cancel = gate.register_cancel(move || fired_bg.store(true, Ordering::SeqCst));
+        let guard = gate.try_enter_op().expect("enter before suspend");
+        assert_eq!(gate.active_ops(), 1);
+
+        gate.set_suspended(true);
+        assert!(fired.load(Ordering::SeqCst));
+        assert!(gate.try_enter_op().is_none(), "suspended gate rejects new ops");
+        assert!(!gate.wait_drained(Duration::from_millis(20)));
+        drop(guard);
+        assert!(gate.wait_drained(Duration::from_millis(200)));
+
+        gate.set_suspended(false);
+        assert!(gate.try_enter_op().is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_test_mitm() -> Arc<egress_gateway::MitmHandle> {
+        struct AllowAll;
+        struct Permit;
+        impl egress_gateway::EffectPermit for Permit {
+            fn record_outcome(
+                self: Box<Self>,
+                _: egress_gateway::EffectOutcome,
+            ) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn mark_indeterminate(self: Box<Self>) {}
+        }
+        impl egress_gateway::EffectInterceptor for AllowAll {
+            fn intercept(
+                &self,
+                _: &egress_gateway::EffectAttempt<'_>,
+            ) -> std::io::Result<Box<dyn egress_gateway::EffectPermit>> {
+                Ok(Box::new(Permit))
+            }
+        }
+        Arc::new(
+            egress_gateway::MitmInterceptor::start_with(
+                egress_gateway::MitmConfig::default(),
+                egress_gateway::CapabilitySet::default(),
+                Arc::new(AllowAll),
+                Box::new(egress_gateway::StubEmitter::new()),
+                None,
+            )
+            .expect("start test mitm"),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn execution_controller_freezes_setsid_descendants_stat_fallback_resumes_and_kills_fast() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("pids");
+        let script = format!(
+            "trap '' TERM; setsid sh -c 'trap \"\" TERM; sleep 300' </dev/null >/dev/null 2>&1 & printf '%s %s' \"$$\" \"$!\" > '{}'; wait",
+            pid_file.display()
+        );
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut group = ProcessGroup::spawn(command).await.expect("spawn group");
+        let pids = wait_for_pids(&pid_file, 2).await.expect("both pids");
+        let leader = group.leader_pid().expect("leader pid");
+
+        // Both fast `children` scan and `/proc/[0-9]*/stat` fallback must find leader + setsid child.
+        let fast = collect_descendants_from_root(leader, false, false);
+        let fallback = collect_descendants_from_root(leader, false, true);
+        for pid in &pids {
+            assert!(fast.contains(pid), "fast scan missing {pid}: {fast:?}");
+            assert!(
+                fallback.contains(pid),
+                "stat fallback scan missing {pid}: {fallback:?}"
+            );
+        }
+
+        let registry = WorkloadGroupRegistry::new();
+        let guard = registry.register(leader, Some(leader), false);
+        group.attach_workload(&registry, guard.id());
+
+        // Active trampoline setup handshake delays suspension until SetupGuard drops.
+        let setup_guard = registry.begin_setup().expect("begin setup");
+        let gate = SuspendGate::new();
+        let mitm = start_test_mitm();
+        let policy = Arc::new(crate::test_support::open_policy(Vec::new()));
+        let controller = Arc::new(ExecutionController::new(
+            policy,
+            Arc::clone(&mitm),
+            Arc::clone(&gate),
+            Arc::clone(&registry),
+            Duration::from_millis(500),
+        ));
+        let ctrl_bg = Arc::clone(&controller);
+        let suspend_task = std::thread::spawn(move || {
+            policy::ExecutionControlHandler::apply_execution_state(
+                &*ctrl_bg,
+                policy::AgentExecutionState::Suspended,
+                1,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!suspend_task.is_finished(), "must wait for active_setups == 0");
+        drop(setup_guard);
+
+        assert_eq!(
+            suspend_task.join().expect("join"),
+            Ok(policy::AgentExecutionState::Suspended)
+        );
+        assert!(registry.begin_setup().is_err(), "spawns refused while suspended");
+        for &pid in &pids {
+            assert!(
+                pid_threads_in_states(pid, &['T', 't']),
+                "pid {pid} must be verified in kernel TASK_STOPPED"
+            );
+        }
+
+        // Resume via SIGCONT and confirm both processes leave `'T'` state.
+        assert_eq!(
+            policy::ExecutionControlHandler::apply_execution_state(
+                &*controller,
+                policy::AgentExecutionState::Running,
+                2,
+            ),
+            Ok(policy::AgentExecutionState::Running)
+        );
+        for &pid in &pids {
+            assert!(
+                pid_threads_in_states(pid, &['R', 'S', 'D']),
+                "pid {pid} must resume from TASK_STOPPED"
+            );
+        }
+
+        // Re-suspend and verify frozen teardown skips 1s SIGTERM grace and leaves zero orphans.
+        assert_eq!(
+            policy::ExecutionControlHandler::apply_execution_state(
+                &*controller,
+                policy::AgentExecutionState::Suspended,
+                3,
+            ),
+            Ok(policy::AgentExecutionState::Suspended)
+        );
+        let started = Instant::now();
+        let status = tokio::time::timeout(Duration::from_secs(5), group.stop())
+            .await
+            .expect("frozen stop bounded")
+            .expect("stop ok");
+        let elapsed = started.elapsed();
+        assert!(!status.success());
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "frozen group.stop() must skip 1s SIGTERM grace, took {elapsed:?}"
+        );
+        assert!(
+            processes_exit(&pids).await,
+            "leader and setsid grandchild must exit with zero orphans: {pids:?}"
+        );
+        drop(guard);
+        assert_eq!(
+            policy::ExecutionControlHandler::apply_execution_state(
+                &*controller,
+                policy::AgentExecutionState::Running,
+                4,
+            ),
+            Ok(policy::AgentExecutionState::Running)
+        );
     }
 }

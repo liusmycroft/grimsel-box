@@ -68,10 +68,24 @@ pub enum SchemaStage {
     },
 }
 
+/// Callback registered by the box supervisor to freeze (`SIGSTOP`) or resume (`SIGCONT`)
+/// all workload process trees and drain in-process host operations on control-plane directives.
+pub trait ExecutionControlHandler: Send + Sync + 'static {
+    /// Applies `desired` at `fence_seq` and returns the verified host execution state.
+    fn apply_execution_state(
+        &self,
+        desired: dbox_proto::AgentExecutionState,
+        fence_seq: u64,
+    ) -> Result<dbox_proto::AgentExecutionState, String>;
+
+    /// Reads the current verified host execution state for periodic heartbeats.
+    fn current_execution_state(&self) -> dbox_proto::AgentExecutionState;
+}
+
 /// Backing policy authority: either local durable Dogwood or remote `grimsel`.
 enum AuthorityBackend {
     Local(Box<Authority>),
-    Remote(RemoteAuthority),
+    Remote(Box<RemoteAuthority>),
 }
 
 impl AuthorityBackend {
@@ -274,6 +288,32 @@ impl AuthorityBackend {
     fn shutdown_remote(&self) {
         if let Self::Remote(remote) = self {
             remote.shutdown();
+        }
+    }
+
+    fn is_residency_suspended(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            Self::Remote(remote) => remote.is_residency_suspended(),
+        }
+    }
+
+    fn set_execution_control_handler(&self, handler: Arc<dyn ExecutionControlHandler>) {
+        if let Self::Remote(remote) = self {
+            remote.set_execution_control_handler(handler);
+        }
+    }
+
+    fn wait_remote_in_flight_drained(&self, timeout: std::time::Duration) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::Remote(remote) => remote.wait_in_flight_drained(timeout),
+        }
+    }
+
+    fn set_host_mount_roots(&self, readable_mounts: Vec<String>, writable_mounts: Vec<String>) {
+        if let Self::Remote(remote) = self {
+            remote.set_host_mount_roots(readable_mounts, writable_mounts);
         }
     }
 
@@ -496,7 +536,7 @@ impl PolicyEngine {
         );
         let remote = RemoteAuthority::open(config)?;
         Ok(Self::assemble_backend(
-            AuthorityBackend::Remote(remote),
+            AuthorityBackend::Remote(Box::new(remote)),
             ToolGrammars::default(),
             EffectivePolicy {
                 engine: ENGINE_ID,
@@ -542,6 +582,39 @@ impl PolicyEngine {
     /// Safe to call multiple times and a no-op for local policy engines.
     pub fn shutdown_remote(&self) {
         self.authority.shutdown_remote();
+    }
+
+    /// Returns whether the remote Grimsel control plane has placed this box in residency-suspended
+    /// mode (always `false` for local policy engines).
+    #[must_use]
+    pub fn is_residency_suspended(&self) -> bool {
+        self.authority.is_residency_suspended()
+    }
+
+    /// Registers the host [`ExecutionControlHandler`] used to apply remote `SIGSTOP`/`SIGCONT`
+    /// directives. Any directive received before registration is replayed synchronously on entry.
+    /// No-op for local policy engines.
+    pub fn set_execution_control_handler(&self, handler: Arc<dyn ExecutionControlHandler>) {
+        self.authority.set_execution_control_handler(handler);
+    }
+
+    /// Waits until all remote in-flight filesystem requests have settled, or until `timeout`
+    /// elapses. Always returns `true` for local policy engines.
+    #[must_use]
+    pub fn wait_remote_in_flight_drained(&self, timeout: std::time::Duration) -> bool {
+        self.authority.wait_remote_in_flight_drained(timeout)
+    }
+
+    /// Configures the effective host readable and writable mount roots attached to remote
+    /// `shell:spawn` decision and outcome envelopes. Paths are normalized, deduplicated, and
+    /// sorted. No-op for local policy engines.
+    pub fn set_host_mount_roots(
+        &self,
+        readable_mounts: Vec<String>,
+        writable_mounts: Vec<String>,
+    ) {
+        self.authority
+            .set_host_mount_roots(readable_mounts, writable_mounts);
     }
 
     fn assemble(authority: Authority, grammars: ToolGrammars, effective: EffectivePolicy) -> Self {
